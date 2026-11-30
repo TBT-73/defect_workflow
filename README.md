@@ -151,6 +151,22 @@ that already ran with different inputs stops the run, so results from two sets o
 mix: start that step again with `--redo STEP` (its old folders are kept, renamed
 `<name>.old-<time>`), or keep the old results with `--force`.
 
+**Changing the runner settings while it runs.** `dwf.py` reads `NAME.run` again whenever it changes,
+at its next poll, and the step that is running takes up a new `max_jobs`, `array`, `array_min`,
+`max_walltime`, `walltime`, `walltime_safety`, `max_restarts` or `poll` (the log says which); the
+steps after it get the new settings too. A lower `max_jobs` cancels the newest of its jobs that
+haven't started yet, which go back in its queue to go as places free up; jobs that are running
+finish as they are. So to go from 200 jobs queued to 50, change the one line and wait a poll. An
+edit that doesn't read (a typo) gets a warning, and the old settings stay until the file changes
+again. Other runner settings, and anything in `NAME.parameters`, still need a restart.
+
+**Cancelling jobs yourself.** A CASTEP job you cancel (`scancel`, even `scancel -u $USER`) isn't a
+failure. One that hadn't started goes back in the queue as it was; one that had carries on as after
+a time limit, from its `.check` or its last geometry step, without counting as a restart
+(`max_restarts` isn't used up). While `dwf.py` runs it sends them again as `max_jobs` allows, so to
+stop everything, touch `STOP` first and cancel after; the next run sends them again. (Slurm only:
+other schedulers' cancelled jobs still count as failed.)
+
 **The CASTEP jobs** all go through the job runner (`run_batch`), which plans each job (dry run,
 cores or nodes, memory, walltime), submits it, waits and restarts a relaxation that runs out of
 time, never with more than `max_jobs` jobs queued or running: a restart waits for a place, so a
@@ -1840,7 +1856,7 @@ default `mace_pack` ([MACE](#mace) has their own settings, and B2's, C1's and C4
 | `submit_cmd` | `sbatch` | The command that submits a job. |
 | `status_cmd` | `squeue` or `qstat` | The command that lists queued and running jobs. |
 | `poll` | `120 s` | Seconds between checks of the queue. |
-| `max_jobs` | no limit | The most jobs, and dry runs, of one step in the queue at once (with `array`, each task of an array counts; with `pack` too, each task is a node of N jobs). |
+| `max_jobs` | no limit | The most jobs, and dry runs, of one step in the queue at once (with `array`, each task of an array counts; with `pack` too, each task is a node of N jobs). Taken up while `dwf.py` runs: a lower one cancels the newest jobs that haven't started, which go back in its queue (Stopping and carrying on). |
 | `tolerate_failures` | `false` (`true` for C2, C3, C5, C6, C7, C8, D1, D2, F1 and F2) | A job that fails is marked as failed and the others carry on, instead of the run stopping. `--resubmit-failed` starts failed jobs again. |
 | `pack` | `1` | Run up to N of a step's jobs side by side on one node, in one job: with `charging : node`, each on `cores_per_node`/N cores and its share of the node's memory; with `charging : core`, each with its own cores, the pack asking for them all, as many as one node holds ([How a run works](#how-a-run-works)). With `array`, the packs go as job arrays, one pack a task. Needs `cores_per_node` and a jobscript whose CASTEP line uses `srun`. |
 | `array` | `1` | With Slurm: send a step's jobs as job arrays of up to N tasks instead of one `sbatch` each, the jobs planned alike in one array (others in arrays of their own). `max_jobs` still counts every task, and the queue is topped up with a new array once `array_min` places are free; the queue is read with one `squeue -r` a poll. For steps of thousands of jobs, such as C2 of a big screen; keep N within the site's array limit. With `pack`, each task is a pack, a node running N jobs side by side ([How a run works](#how-a-run-works)). |
@@ -2635,6 +2651,20 @@ done, as with `--resubmit-failed` (`max_restarts : 0`) resubmitting the packs' c
 stopped with restarts held sent them on its next run as they were, without planning them again
 from their dry runs; and with job arrays (one calculation a task) the queue stayed at `max_jobs`
 too.
+
+Cancelled jobs and a live `max_jobs` were checked with a stand-in Slurm that tells pending from
+running jobs and answers `scancel`, `squeue -r` and `sacct`, through `run_batch` in job arrays
+(`array` 6, `max_jobs` 6). The first array, cancelled while pending (as `scancel -u` does), went
+back in the queue and was sent again, nothing marked failed; a single point cancelled while it ran
+started again, and a relaxation cancelled after its first geometry step carried on from that step
+(its `.cell` rewritten, the first kept as `.cell.start`), both with `restarts` 0 and `cancels` 1.
+With `max_jobs` lowered from 6 to 2 while six tasks were pending, the four newest were cancelled and
+went back in the queue, the queue held at most two jobs after every submission from then on, and all
+the jobs finished. `sacct`'s states were read for an array task with a record of its own, for one in
+its array's unexpanded record (`209251_[0-49]`, `[4-9%2]`, and not beyond its range) and for a plain
+job. A real example project's `.run` gave the new `max_jobs` to the running step and to later ones
+after an edit, nothing when unchanged, and a warning and the old settings after an edit that didn't
+read.
 
 The MACE jobs' queue reads were checked with a stand-in queue: one read a poll and no call for
 each job, also with 995 jobs of a run that had died recorded and never seen to end (the older

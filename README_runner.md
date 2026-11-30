@@ -390,6 +390,7 @@ Every restart:
 - uses the longest walltime;
 - renames the old `.err` files;
 - plans the job again with the memory measured so far, so a badly placed job can move to a fuller layout or another partition;
+- in batch mode, a job cancelled while it ran (`scancel`; Slurm says CANCELLED) carries on the same way, but doesn't count as a restart, and one cancelled before it started just goes back in the queue: neither is a failure;
 - in batch mode (`--batch`, and every CASTEP step of `dwf.py`), waits for a place under `max_jobs`: it is made ready at once, and sent as soon as there is room, before any job that hasn't run yet. A pack or job-array task that ran out of time restarts one job per calculation, so without this a round of packs reaching their time limit together could put many times `max_jobs` jobs in the queue (a size series, `--conv`, sends its restarts straight away, as it always has).
 
 The script stops with an explanation if a job made no progress, already had the longest
@@ -526,7 +527,9 @@ A batch file is written like a `.conv` file and holds:
 - `kspacing` (for jobs without their own grid), `energy`, `workdir` (default
   `batch_<file name>`);
 - `max_jobs` (the most jobs queued at once), `tolerate_failures` (a job that fails is marked
-  failed and the others carry on), `pack` and `array` (below);
+  failed and the others carry on), `pack` and `array` (below). A job cancelled with `scancel` isn't
+  a failure: it goes back in the queue. (Under `dwf.py`, `max_jobs` and a few other settings are
+  also taken up from `NAME.run` while it runs: see its README.)
 - `%block jobs`, one job per line: `name  structure-file  [option=value ...]`.
 
 Job options: `kind=geom|sp` (a relaxation, carried on from its `.check` when it runs out of

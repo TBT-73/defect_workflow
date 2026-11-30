@@ -2946,6 +2946,75 @@ def killed_at_time_limit(calc, args):
                for f in calc.dir.iterdir())
 
 
+# Slurm's last state for a job that has left the queue (sacct), e.g. 'COMPLETED', 'TIMEOUT' or
+# 'CANCELLED by 406748': the job's own record, or for a task of a job array that never started,
+# its array's record (e.g. 123_[0-49], or 123_[3,5-9%10]). None without Slurm, or if sacct can't
+# say.
+#   Called by: job_cancelled()
+def slurm_end_state(jobid, args):
+    if "sbatch" not in (args.submit_cmd or ""):
+        return None
+    base, _, task = str(jobid).partition("_")
+    try:
+        res = subprocess.run(["sacct", "-n", "-X", "-P", "-j", base, "-o", "JobID,State"],
+                             capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if res.returncode != 0:
+        return None
+
+    # Whether an array's record covers this task: its index ranges, as sacct writes them.
+    def covers(spec):
+        for part in spec.split("%")[0].split(","):
+            lo, _, hi = part.partition("-")
+            if lo.isdigit() and (hi or lo).isdigit() and int(lo) <= int(task) <= int(hi or lo):
+                return True
+        return False
+
+    for line in res.stdout.splitlines():
+        jid, _, state = line.strip().partition("|")
+        if jid == str(jobid) or (task.isdigit() and jid.startswith(base + "_[")
+                                 and covers(jid[len(base) + 2:-1])):
+            return state.strip()
+    return None
+
+
+# Whether a job that has left the queue was cancelled rather than failed: run_batch cancelled it
+# itself (runner_cancelled: max_jobs was lowered), or Slurm says CANCELLED (scancel, by you or
+# anyone allowed to). A cancelled job isn't a failure: back_in_queue sends it again.
+#   Called by: wait_for()
+#   Calls:     slurm_end_state()
+def job_cancelled(calc, args):
+    info = calc.info()
+    if info.get("runner_cancelled"):
+        return True
+    state = slurm_end_state(info.get("jobid"), args)
+    return bool(state) and state.upper().startswith("CANCELLED")
+
+
+# Puts a cancelled job back (batch mode). One that never started (no output since it was
+# submitted: Calc.run_text) goes back in run_batch's queue as it was, without its job, as if it had
+# never been sent; one that had started carries on as after a time limit (restart, cancelled: from
+# its .check or its last geometry step, without counting a restart), held for run_batch to send
+# when max_jobs leaves a place.
+#   Called by: wait_for()
+#   Calls:     Calc.run_text(), restart()
+def back_in_queue(calc, args):
+    info = calc.info()
+    jobid, ours = info.get("jobid"), info.pop("runner_cancelled", None)
+    calc.save(info)
+    if calc.run_text().strip():
+        restart(calc, args, defer=True, cancelled=True)
+        return
+    for key in ("jobid", "submitted", "pack"):
+        info.pop(key, None)
+    info["runs"] = [r for r in info.get("runs", []) if r.get("jobid") != jobid]
+    calc.save(info)
+    if not ours:
+        log(f"{calc.name} (job {jobid}) was cancelled before it started - it goes back in the "
+            "queue")
+
+
 # The structure to restart a relaxation from when it can't carry on from its .check.
 # Takes the last 'Fractional coordinates' table printed before the last 'finished iteration' in the
 # .castep (all runs) - the structure of the last geometry step CASTEP finished - or, if the .castep
@@ -3027,12 +3096,15 @@ def planning_dryrun(calc, ctx):
 #   marks it restart_ready instead, without a job, and run_batch submits it when max_jobs leaves
 #   a place (so a pack or array that ran out of time, whose jobs restart one by one, can't put
 #   many more jobs in the queue than max_jobs).
-#   Called by: handle_failure()
+# With cancelled (back_in_queue: a job cancelled while it ran, by you or by run_batch), it carries
+# on the same way, as from a time limit, but doesn't count a restart (it isn't the job's doing),
+# so max_restarts doesn't stop it, and neither does a run that made no progress.
+#   Called by: back_in_queue(), handle_failure()
 #   Calls:     Calc.err_files(), Calc.run_text(), add_sbatch_option(), calibrate(), cell_options(),
 #              file_size(), finalize(), killed_at_time_limit(), last_geometry(), planning_dryrun(),
 #              run_time_for(), sbatch_value(), set_param(), slurm_seconds(), submit(),
 #              write_cell()
-def restart(calc, args, defer=False):
+def restart(calc, args, defer=False, cancelled=False):
     """Resubmit a job that stopped before the end, when it can carry on:
      - CASTEP stopped itself at run_time: a relaxation carries on from its .check file
        (continuation : default);
@@ -3051,13 +3123,18 @@ def restart(calc, args, defer=False):
                   and bool(re.search(r"^\s*continuation\b", param, re.I | re.M))
                   and bool(CHECK_UNREADABLE.search(seg + errs)))
     stopped = OUT_OF_TIME in seg and not unreadable          # CASTEP stopped at run_time
-    killed = not finished and not unreadable and killed_at_time_limit(calc, args)
+    killed = cancelled or (not finished and not unreadable and killed_at_time_limit(calc, args))
     if not (unreadable or stopped or killed):
         return False
     cut = stopped and not finished                 # ... but didn't finish writing the .check
     what, n = f"{calc.name} (job {info.get('jobid')})", info.get("restarts", 0)
-    if unreadable:
+    nocheck = bool(re.search(r"^\s*write_checkpoint\s*[:=\s]\s*none\b", param, re.I | re.M))
+    if cancelled:
+        why = "was cancelled while it ran"
+    elif unreadable:
         why = "could not read its .check file"
+    elif cut and nocheck:
+        why = "stopped itself at run_time (no .check to carry on from: write_checkpoint : none)"
     elif cut:
         why = "stopped at run_time but did not finish writing its .check file" + (
             " before the time limit" if killed else "")
@@ -3065,7 +3142,7 @@ def restart(calc, args, defer=False):
         why = "stopped itself before the time limit" if stopped else "was stopped at the time limit"
     more = ("Give it more nodes (max_nodes) or a longer walltime (max_walltime, or #SBATCH "
             "--time in the jobscript), then rerun.")
-    if n >= args.max_restarts:
+    if n >= args.max_restarts and not cancelled:
         die(f"{what} {why}, after {n} restarts already (max_restarts). "
             + ("Check its output files and the disk quota." if unreadable or cut else more))
     check = calc.dir / f"{calc.seed}.check"
@@ -3086,7 +3163,8 @@ def restart(calc, args, defer=False):
     for run in info.get("runs", []):               # runs submitted by an older version
         run.setdefault("procs", info.get("ncores"))
     if info.get("runs"):                           # for job_timing: count its walltime?
-        info["runs"][-1]["end"] = "killed" if killed else "unreadable" if unreadable else "stopped"
+        info["runs"][-1]["end"] = ("cancelled" if cancelled else "killed" if killed else
+                                   "unreadable" if unreadable else "stopped")
     calc.save(info)
 
     calibrate(*args.all, args)                     # plan it again, with what's known now
@@ -3095,7 +3173,7 @@ def restart(calc, args, defer=False):
         desc = finalize(calc, text, args.ctx, args, quiet=True, show=False, pack=1)
     info = calc.info()
     new_procs = info.get("ncores")
-    if not progress and (not had or not longest or had >= longest) and not (
+    if not cancelled and not progress and (not had or not longest or had >= longest) and not (
             new_procs and old_procs and new_procs > old_procs):
         die(f"{what} ran out of time before it finished a single geometry step. {more}" if geom
             else f"{what} was stopped at the time limit, already with the longest walltime. "
@@ -3128,7 +3206,8 @@ def restart(calc, args, defer=False):
                        f"{calc.name}: {len(atoms)} atoms, {atoms.get_chemical_formula()}, the "
                        f"structure after {steps} geometry steps (from {source})", **opts)
     if not geom and calc.castep.exists():          # a single point starts again
-        calc.castep.rename(calc.castep.with_name(f"{calc.castep.name}.timeout-{stamp}"))
+        calc.castep.rename(calc.castep.with_name(
+            f"{calc.castep.name}.{'cancelled' if cancelled else 'timeout'}-{stamp}"))
     for f in calc.err_files():                     # (else it looks failed straight away)
         f.rename(f.with_name(f"{f.name}.{stamp}"))
     job = calc.dir / JOBSCRIPT
@@ -3138,7 +3217,7 @@ def restart(calc, args, defer=False):
     if tmax:
         job.write_text(add_sbatch_option(script, f"--time={tmax}"))
     margin = info.get("margin_factor", 1.0)
-    if killed and re.search(r"^\s*run_time\b", param, re.I | re.M):
+    if killed and not cancelled and re.search(r"^\s*run_time\b", param, re.I | re.M):
         margin *= 2                                # stop earlier next time
     if geom:
         new = {"continuation": "default" if use_check else None}
@@ -3147,7 +3226,9 @@ def restart(calc, args, defer=False):
         if smax:
             new["run_time"] = run_time_for(smax, margin)
         set_param(calc, **new)
-    info.update(restarts=n + 1, walltime=tmax, margin_factor=margin)
+    info.update(restarts=n if cancelled else n + 1, walltime=tmax, margin_factor=margin)
+    if cancelled:                                  # (not a restart: max_restarts isn't used up)
+        info["cancels"] = info.get("cancels", 0) + 1
     calc.save(info)
     how = ("from its .check file" if use_check else
            f"from the structure of its last geometry step (step {steps})" if steps else
@@ -3235,10 +3316,14 @@ def handle_failure(calc, args, resubmitted, key="jobid"):
 # (mark_failed) and counts as finished. With array : N the queue is read once a poll for all the
 # jobs (queue_states) instead of a squeue call for each. progress (run_batch's) is called on every
 # poll, once the jobs have been checked. A job handle_failure held for a restart (restart_ready)
-# is no longer waited for, and wait_for returns, so run_batch can send it within max_jobs.
+# is no longer waited for, and wait_for returns, so run_batch can send it within max_jobs. In batch
+# mode a job that left the queue cancelled (job_cancelled: by scancel, or by run_batch for a lower
+# max_jobs) isn't a failure: back_in_queue sends it again, and wait_for returns for run_batch to do
+# so. It also returns when the project's .run file has changed (live_check, from Project.batch),
+# so run_batch takes up its new settings within a poll.
 #   Called by: series_main(), prepare_all(), run_batch()
-#   Calls:     Calc.done(), Calc.err_files(), dryrun_output(), handle_failure(), job_active(),
-#              mark_failed(), queue_states(), remove_check()
+#   Calls:     Calc.done(), Calc.err_files(), back_in_queue(), dryrun_output(), handle_failure(),
+#              job_active(), job_cancelled(), mark_failed(), queue_states(), remove_check()
 def wait_for(calcs, args, key="jobid", any_done=False, progress=None):
     """Poll until every calc's job (key='jobid') or dry run (key='dryrun_jobid') is done
     (with any_done, until at least one is). Returns False if --no-wait and some are still
@@ -3249,6 +3334,8 @@ def wait_for(calcs, args, key="jobid", any_done=False, progress=None):
         is_done, what = (lambda c: dryrun_output(c) is not None), " dry run"
     gone, resubmitted, announced, held = {c.name: 0 for c in calcs}, set(), False, False
     stop = getattr(args, "stop_file", None)
+    batch = bool((getattr(args, "ctx", None) or {}).get("batch"))
+    changed = getattr(args, "live_check", None) if key == "jobid" else None
     while True:
         if stop and stop.exists():
             stop.unlink()
@@ -3273,16 +3360,21 @@ def wait_for(calcs, args, key="jobid", any_done=False, progress=None):
             if c.err_files() or not there:
                 gone[c.name] += 1          # job left the queue: confirm over a few polls
                 if c.err_files() or gone[c.name] >= 3:
+                    cancelled = key == "jobid" and batch and not there and job_cancelled(c, args)
                     try:
-                        handle_failure(c, args, resubmitted, key)
+                        if cancelled:              # not a failure: it goes again
+                            back_in_queue(c, args)
+                        else:
+                            handle_failure(c, args, resubmitted, key)
                     except SystemExit as err:
                         if key != "jobid" or not getattr(args, "tolerate_failures", False):
                             raise
                         mark_failed(c, err)        # note it and carry on with the others
                         waiting.remove(c)
                     gone[c.name] = 0
-                    if c.peek().get("restart_ready"):   # back to run_batch, to go within max_jobs
-                        waiting.remove(c)
+                    if c in waiting and (c.peek().get("restart_ready")    # back to run_batch,
+                                         or (cancelled and not c.peek().get("jobid"))):
+                        waiting.remove(c)          # to go within max_jobs
                         held = True
             else:
                 gone[c.name] = 0
@@ -3291,6 +3383,8 @@ def wait_for(calcs, args, key="jobid", any_done=False, progress=None):
         if not waiting or held:
             return True
         if any_done and len(waiting) < len(calcs):
+            return True
+        if changed and changed():          # the .run file changed: run_batch takes it up
             return True
         if args.no_wait and not any(gone.values()):
             log("still queued/running: " + ", ".join(
@@ -3527,6 +3621,13 @@ def job_spec(job, base):
     return hashlib.md5(json.dumps(data, sort_keys=True, default=str).encode()).hexdigest()
 
 
+# The runner settings run_batch takes up from the project's .run file while a batch runs
+# (Project.live_runner), without a restart: how many jobs it keeps queued, in what arrays, for how
+# long, how often it polls and how many restarts it allows.
+LIVE_KEYS = ("max_jobs", "array", "array_min", "max_walltime", "walltime", "walltime_safety",
+             "max_restarts", "poll")
+
+
 # Runs a list of CASTEP calculations of any kind and returns what they gave: batch mode, used by
 # the workflow and by --batch.
 # jobs is a list of dicts, one per calculation:
@@ -3573,16 +3674,19 @@ def job_spec(job, base):
 # tolerate_failures, a job that fails is marked failed (mark_failed) and the others carry on;
 # --resubmit-failed starts failed jobs again from the beginning. A job whose inputs changed since it
 # was set up (job_spec) is set up again if it never ran; one that has run stops the script, unless
-# --force (which keeps its results). Rerunning picks up where it left off. Returns {'complete':
-# True/False, 'jobs': {name: job_result}, 'calcs': {name: Calc}}, and writes the results to
-# <workdir>/batch_results.json; 'complete' is False after --prepare-only, or with --no-wait while
-# jobs are still queued.
+# --force (which keeps its results). Rerunning picks up where it left off. While it runs, a change
+# to the project's .run file is taken up within a poll (args.live: LIVE_KEYS), and a lower max_jobs
+# cancels the newest jobs that haven't started (cancel_surplus), which go back in the queue; a job
+# cancelled by anyone else goes back in the queue too (wait_for, back_in_queue), so neither counts
+# as a failure. Returns {'complete': True/False, 'jobs': {name: job_result}, 'calcs': {name:
+# Calc}}, and writes the results to <workdir>/batch_results.json; 'complete' is False after
+# --prepare-only, or with --no-wait while jobs are still queued.
 #   Called by: batch_main(), the workflow
 #   Calls:     Calc(), Calc.done(), Calc.err_files(), array_castep_line(), array_key(), calibrate(),
 #              check_templates(), even_groups(), finalize(), job_result(), job_spec(),
 #              measure_times(), pack_castep_line(), pack_parts(), parse_castep_input(),
-#              prepare_all(), remove_check(), submit(), submit_array(), submit_pack(),
-#              submit_pack_array(), wait_for(), write_progress()
+#              prepare_all(), queue_states(), remove_check(), submit(), submit_array(),
+#              submit_pack(), submit_pack_array(), wait_for(), write_progress()
 def run_batch(workdir, jobs, args, cell_text, param_text, geom_param_text=None, spacing=None,
               energy="auto", share_dryruns=True, stop_file=None, label=None):
     workdir = Path(workdir)
@@ -3680,6 +3784,61 @@ def run_batch(workdir, jobs, args, cell_text, param_text, geom_param_text=None, 
                 listed[m.group(1)] = m.group(2)
     except OSError:
         pass
+
+    live = getattr(args, "live", None)
+
+    # Takes up the runner settings the project's .run file gives now (args.live:
+    # Project.live_runner), if it has changed while the batch runs: those in LIVE_KEYS, logged.
+    def take_live():
+        fresh = live() if live else None
+        if fresh is None:
+            return
+        diff = [(k, getattr(args, k, None), getattr(fresh, k, None)) for k in LIVE_KEYS
+                if getattr(args, k, None) != getattr(fresh, k, None)]
+        for k, _, new in diff:
+            setattr(args, k, new)
+        if diff:
+            log(f"{name}: taking up the .run file's new runner settings: " + ", ".join(
+                f"{k} {'-' if a is None else a} -> {'-' if b is None else b}" for k, a, b in diff))
+
+    # With fewer max_jobs than the jobs queued or running (not counting those cancelled already),
+    # cancels the newest of them that haven't started (queue_states: PENDING; scancel, Slurm only),
+    # marked runner_cancelled: once they have left the queue, wait_for puts them back in the queue
+    # (back_in_queue), to go when there is a place. Running jobs are left to finish.
+    def cancel_surplus(active):
+        if not args.max_jobs or "sbatch" not in (args.submit_cmd or ""):
+            return
+        jobs = {}
+        for c in active:
+            jobs.setdefault(str(c.peek()["jobid"]), []).append(c)
+        mine = [j for j, cs in jobs.items() if not any(c.peek().get("runner_cancelled")
+                                                       for c in cs)]
+        over = len(mine) - args.max_jobs
+        if over <= 0:
+            return
+        states = queue_states() or {}
+        newest = sorted((j for j in mine if states.get(j, "").startswith("PENDING")),
+                        key=lambda j: [int(x) if x.isdigit() else -1 for x in j.split("_")],
+                        reverse=True)[:over]
+        if not newest:
+            return
+        try:
+            ok = subprocess.run(["scancel"] + newest, capture_output=True, text=True,
+                                timeout=120).returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            ok = False
+        if not ok:
+            log(f"WARNING: {name}: couldn't cancel {len(newest)} pending job(s) for max_jobs "
+                f"{args.max_jobs} (scancel failed); they stay queued")
+            return
+        for j in newest:
+            for c in jobs[j]:
+                info = c.info()
+                info["runner_cancelled"] = True
+                c.save(info)
+        log(f"{name}: max_jobs {args.max_jobs}: cancelled the {len(newest)} newest pending "
+            f"job(s) ({sum(len(jobs[j]) for j in newest)} calculation(s)); they go back in the "
+            "queue, and running jobs finish as they are")
 
     def progress():
         state = {c.name: "done" if c.known_done() else "FAILED" if c.peek().get("failed")
@@ -3806,6 +3965,7 @@ def run_batch(workdir, jobs, args, cell_text, param_text, geom_param_text=None, 
             send_pack(group[full * size:])
 
     while True:
+        take_live()                                # (the .run file changed: new max_jobs, ...)
         calibrate(calcs, keys, args)
         measure_times(calcs, keys)
         active = [c for c in todo if c.peek().get("jobid") and not finished(c)]
@@ -3813,6 +3973,7 @@ def run_batch(workdir, jobs, args, cell_text, param_text, geom_param_text=None, 
         queue = [c for c in todo if not c.peek().get("jobid") and not finished(c)
                  and not c.peek().get("restart_ready")]
         running = {c.peek()["jobid"] for c in active}          # jobs, not calculations
+        cancel_surplus(active)                     # (still counted until they have gone)
         while held and (not args.max_jobs or len(running) < args.max_jobs):
             c = held.pop(0)                    # restarts first: each a job of its own, planned
             info = c.info()                    # by restart (a pack's restart on its own)
@@ -5687,6 +5848,7 @@ class Project:
         self.run_path = path.with_name(path.stem + ".run")
         (self.s, self.raw, self.runner_project, self.runner_blocks,
          self.mace_blocks) = read_project(path, self.run_path)
+        self._run_mtime = self.run_path.stat().st_mtime
         self._runners, self._mace, self._model_ids, self._results = {}, {}, {}, {}
         self._mace_args = None
         for step in RUNNER_STEPS:
@@ -5828,10 +5990,45 @@ class Project:
             self._runners[sig] = args
         return self._runners[sig]
 
+    # Whether the project's .run file has changed since it was last read (its modification
+    # time): wait_for asks this every poll (live_check, from Project.batch).
+    #   Called by: Project.live_runner(), wait_for()
+    def run_changed(self):
+        try:
+            return self.run_path.stat().st_mtime != self._run_mtime
+        except OSError:
+            return False
+
+    # A step's runner settings as the .run file gives them now (batch_args of its runner_items),
+    # if the file has changed since it was last read, for run_batch to take up while it runs
+    # (LIVE_KEYS); the steps after it get them too. None if it hasn't changed, or if it can't be
+    # read as it is (an edit half-made): a warning, and the settings stay as they were until the
+    # file changes again.
+    #   Called by: run_batch() (args.live, from Project.batch)
+    #   Calls:     Project.run_changed(), Project.runner_items(), batch_args(), read_project()
+    def live_runner(self, step):
+        if not self.run_changed():
+            return None
+        self._run_mtime = self.run_path.stat().st_mtime
+        old = self.runner_project, self.runner_blocks
+        try:
+            _, _, self.runner_project, self.runner_blocks, _ = read_project(self.path,
+                                                                            self.run_path)
+            return batch_args(self.runner_items(step), self.base,
+                              f"{self.run_path.name} (runner settings of step "
+                              f"{STEP_INDEX[step].label} {step})")
+        except SystemExit as err:
+            self.runner_project, self.runner_blocks = old
+            why = (str(err.code).strip().splitlines() or ["?"])[0][:200]
+            log(f"WARNING: {self.run_path.name} has changed but can't be read as it is ({why}); "
+                "the runner keeps its settings until the file changes again")
+            return None
+
     # Runs a list of CASTEP jobs with run_batch in <workdir>/<subdir>, with
     # the runner settings of the step (its name, e.g. 'relax') and the project's STOP file;
     # keep_check : True keeps the jobs' .check files even with delete_check : true (for jobs that
-    # later jobs start from). Returns run_batch's result ({'complete', 'jobs', 'calcs'}).
+    # later jobs start from). The batch takes up changes to the .run file as it runs (live_runner,
+    # run_changed). Returns run_batch's result ({'complete', 'jobs', 'calcs'}).
     #   Called by: run_screen_jobs(), step_bands(), step_ccd(), step_converge(), step_dielectric(),
     #              step_excite(), step_filter(), step_lineshape(), step_phases(), step_ref_phases(),
     #              step_relax(), step_relaxations(), step_screen(), step_validate(), step_zpl(),
@@ -5843,6 +6040,7 @@ class Project:
         if keep_check and args.delete_check:
             args = copy.copy(args)
             args.delete_check = False
+        args.live, args.live_check = (lambda: self.live_runner(step)), self.run_changed
         return run_batch(self.dir / subdir, jobs, args,
                             cell_text or self.cell_text(), param_text, spacing=spacing,
                             energy=self.s.energy, stop_file=self.dir / "STOP",
