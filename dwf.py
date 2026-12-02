@@ -20,13 +20,13 @@ or --until STEP to stop after a step or phase.
                      A3.2 ref_limits (reference energies at the screening settings: the host,
                      and the pure elements of the host and the dopants)
   B  candidates      B1 generate, B2 scan (the supercell sizes, and MACE on every candidate),
-                     B3 choose (the screening cell), B4 electronic (the electronic cell, from
-                     C4 on: every band-edge valley folded onto Gamma)
-  C  screening,      C1 prerelax (MACE), C2 screen, C3 filter, in the screening cell; then C4
-     ground and      distort (ShakeNBreak's distortions relaxed with MACE, the lowest kept), C5
-     excited states  drelax (CASTEP from those), C6 rank, C7 excite (triplets, localised
-                     levels, ΔSCF), in the electronic cell; C8 validate (optional finite-size
-                     test)
+                     B3 choose (the screening cell: every band-edge valley folded onto Gamma)
+  C  screening,      C1 prerelax (MACE), C2 screen, C3 filter, C4 distort (ShakeNBreak's
+     ground and      distortions relaxed with MACE, the lowest kept), C5 drelax (CASTEP from
+     excited states  those), C6 rank, in the screening cell; C7 spread (how far the survivors'
+                     defect levels spread across k-points), C8 electronic (the electronic cell,
+                     the first size where none spreads); C9 excite (triplets, localised levels,
+                     ΔSCF), in the electronic cell; C10 validate (optional finite-size test)
   D  production      D1 relaxations, D2 zpl (production ΔSCF), in the electronic cell
   E  thermodynamics  E1.1 phases, E1.2 limits (the competing phases of the host and of the
                      dopants D1 has, at the production settings), E2 corrections, E3 formation
@@ -51,9 +51,9 @@ time. Change a setting and the steps that use it, and the steps after them, run 
 jobs whose inputs did not change are reused, and a job that already ran with other inputs
 stops the script, so results from two sets of settings never mix (--redo STEP starts a step
 again from scratch). A work directory made by a dwf.py from when phase D held the ground and
-excited states (D1-D5's model, then D6 rank, D7 excite and D8 validate, now C6-C8; E, F and G
-were production, thermodynamics and lineshapes) is brought up to date, its results kept, with
---migrate.
+excited states (D1-D5's model, then D6 rank, D7 excite and D8 validate, now C6, C9 and C10;
+E, F and G were production, thermodynamics and lineshapes) is brought up to date, its results
+kept, with --migrate.
 
 All CASTEP jobs go through the job runner (PART 1 of this file, run_batch), which runs the
 structures this script builds. Its runner settings (jobscript,
@@ -5247,9 +5247,9 @@ PHASE_TITLES = {"A": "host", "B": "candidate defects, the screening and electron
                 "D": "production ground and excited states", "E": "thermodynamics",
                 "F": "optical lineshapes"}
 # Work directories made while phase D held the ground and excited states (D1-D5's ground-state
-# model, D6 rank, D7 excite and D8 validate, now C6-C8; production, thermodynamics and lineshapes
-# were phases E, F and G): the phase folders that were renamed, the folder that held D6-D8, what
-# they kept there, and the steps that are gone (--migrate, migrate_workdir)
+# model, D6 rank, D7 excite and D8 validate, now C6, C9 and C10; production, thermodynamics and
+# lineshapes were phases E, F and G): the phase folders that were renamed, the folder that held
+# D6-D8, what they kept there, and the steps that are gone (--migrate, migrate_workdir)
 OLD_PHASE_DIRS = {"E_production": "D_production", "F_thermo": "E_thermo",
                   "G_lineshape": "F_lineshape"}
 OLD_D_DIR = "D_states"
@@ -5284,7 +5284,7 @@ BAND_CARRIER = 0.5
 PAIR_BOND_FACTOR = 1.25
 # C4: an atom this close to a complex's centre (Ang) is the centre the distortions are made around
 CENTRE_ATOM_TOL = 0.5
-# C7: two relaxations of a defect (in different cells, or before and after C7 relaxes it) are in the
+# C9: two relaxations of a defect (in different cells, or before and after C9 relaxes it) are in the
 # same basin if no atom near the defect is displaced from its site by more than this differently
 # (Ang)
 BASIN_TOL = 0.2
@@ -5314,13 +5314,17 @@ EXTRA_TASK_KEYS = ("model", "head", "charge", "fmax", "steps", "rattle")
 # within this of one of the defect's components are moved (Ang), and the random displacements are
 # the same every time (this seed)
 MACE_RATTLE_RADIUS, MACE_RATTLE_SEED = 4.0, 11
-# C7, D2: the smallest Kohn-Sham step taken as an excitation (it skips a degenerate partner level),
+# C9, D2: the smallest Kohn-Sham step taken as an excitation (it skips a degenerate partner level),
 # eV; and a mode's energy from a curvature, hbar sqrt(eV / (amu Ang^2)), in eV
 KS_STEP_MIN = 0.1
 HW_UNIT = 0.0646541
-# B4: how far beyond the ladder (in steps of ELECTRONIC_STEP Ang, at most ELECTRONIC_TRIES of them)
-# to look for a cell that folds every band-edge k-point onto Gamma
-ELECTRONIC_STEP, ELECTRONIC_TRIES = 0.5, 30
+# B3: how far beyond the ladder (in steps of FOLD_STEP Ang, at most FOLD_TRIES of them) to look
+# for a screening cell that folds every band-edge k-point onto Gamma
+FOLD_STEP, FOLD_TRIES = 0.5, 30
+# C7: the k-points of its single points, a Monkhorst-Pack grid that leaves Gamma out (an even grid
+# without an offset): a defect level there is the defect band away from its Gamma point, so the
+# spread across them shows how far the defect's states overlap their periodic images
+SPREAD_KGRID = (2, 2, 2)
 # F2: the model's relaxation of the big cell before its force constants (eV/Ang, steps), the
 # lowest mode energy counted (eV; below it, the cell's translations) and how often (s) a phonon job
 # saves the force constants it has so far
@@ -5439,8 +5443,7 @@ PROJECT_KEYWORDS = {
     "scan_unconverged": (_choice("drop", "largest"), "drop"),
     "supercell": (_size, None), "screen_min_image": (_num("ang", "A"), None),
     "screen_coverage": (_num(), 0.95),
-    "electronic_cell": (_cellsize, None), "electronic_depth": (_num("eV"), 0.25),
-    "decay_length_multiple": (_num(), 4.0),
+    "electronic_cell": (_cellsize, None),
     # C: screening, ground and excited states
     "screen_charges": (_ints(), [-1, 0, 1]),
     "screen_levelless": (_choice("all", "neutral"), "all"),
@@ -5459,7 +5462,6 @@ PROJECT_KEYWORDS = {
     "charge_margin": (_num("eV"), 0.5), "carrier_reach": (_num("eV"), 1.0),
     "carrier_fraction": (_num(), 0.2),
     "distort_around": (_choice("auto", "centre", "each", "anchor", "vacancy"), "auto"),
-    "distort_cell": (_choice("electronic", "screening"), "electronic"),
     "rattle_stdev": (_num("ang", "A"), None), "rattle_dmin": (_num("ang", "A"), None),
     "oxidation_states": ("lines", None),
     "distortion_min_gain": (_num("eV"), 0.05), "share_rounds": (_num(cast=int), 2),
@@ -5524,13 +5526,15 @@ RUNNER_KEYS = {"jobscript", "dryrun_jobscript", "partitions", "max_cores", "core
 # runner_<group>, then by %block runner_<step> (Project.runner_items). host is for phase A's
 # steps and the competing phases wherever they run (A3.1, E1.1: small cells, which stop the
 # step if one fails). screen is both a step and a group: runner_screen is for every defect step
-# at the screening settings (C2, C3's single points, C5, C6, C7), and runner_filter,
-# runner_drelax, runner_rank or runner_excite changes it for one of them; runner_production is
-# for every step at the production settings (C8, D1, D2, F1, F2's single points).
+# at the screening settings (C2, C3's single points, C5, C6, C7, C9), and runner_filter,
+# runner_drelax, runner_rank, runner_spread or runner_excite changes it for one of them;
+# runner_production is
+# for every step at the production settings (C10, D1, D2, F1, F2's single points).
 RUNNER_STEPS = {"converge": "host", "relax": "host", "bands": "host", "dielectric": "host",
                 "ref_phases": "host", "phases": "host",
                 "screen": "screen", "filter": "screen", "drelax": "screen",
-                "rank": "screen", "excite": "screen", "validate": "production",
+                "rank": "screen", "spread": "screen", "excite": "screen",
+                "validate": "production",
                 "relaxations": "production", "zpl": "production", "ccd": "production",
                 "lineshape": "production"}
 RUNNER_GROUPS = ("host", "screen", "production")
@@ -5583,13 +5587,17 @@ _NO_C2B = ("has been removed, with step C2b (the Gamma-only check of the screeni
 _NO_C2C = "has been removed, with step C2c (the size check of the screening cell)"
 _NO_SERIES = ("has been removed with the CASTEP size series of one defect (the old B3): B2 now "
               "scans every candidate with MACE, and the survivors run in the electronic cell "
-              "(B4) from C4 on")
+              "(C8) from C9 on")
 _NO_E0 = ("has been removed with E0's size series: every defect now runs in the electronic cell "
-          "(B4), and C8 (validate : true) tests its finite-size error on a few defects")
+          "(C8), and C10 (validate : true) tests its finite-size error on a few defects")
 _NO_E2 = ("has been removed with the old E2: F2 (lineshape : true) trains its own model on the "
           "production runs")
 _NO_MODEL = ("has been removed, with D1-D5 (the ground-state model): C6 ranks C5's "
              "relaxations, with sharing between charge states")
+_NO_FLOOR = ("has been removed, with the Gamma-only floor estimated from the band masses: B3 "
+             "sizes the screening cell by screen_coverage and folding (screen_min_image still "
+             "gives a floor yourself), and C7 measures how far each survivor's defect levels "
+             "spread across k-points, which sizes the electronic cell (C8)")
 RETIRED = {"series_tol": _NO_E0, "runner_cells": _NO_E0, "finetune": _NO_E2,
            "max_formation_energy": "has been removed: C3 no longer drops a defect on its absolute "
                                    "formation energy, which could drop every defect of a dopant "
@@ -5600,7 +5608,7 @@ RETIRED = {"series_tol": _NO_E0, "runner_cells": _NO_E0, "finetune": _NO_E2,
                      "filter on)",
            "triage_window": "has been renamed: use configuration_margin (in eV; giving it switches "
                             "the filter on)",
-           "zpl_window": "has been removed, with step C3b and its Kohn-Sham ZPL estimate: C7 "
+           "zpl_window": "has been removed, with step C3b and its Kohn-Sham ZPL estimate: C9 "
                          "filters on the ΔSCF ZPL instead (excite : true, excite_window)",
            "series_defect": _NO_SERIES,
            "series_charge": _NO_SERIES + " (in every charge state the defect reaches D in)",
@@ -5618,9 +5626,11 @@ RETIRED = {"series_tol": _NO_E0, "runner_cells": _NO_E0, "finetune": _NO_E2,
            "runner_dispersion": _NO_C2B,
            "size_check": _NO_C2C, "size_check_window": _NO_C2C, "size_check_max": _NO_C2C,
            "size_check_defects": _NO_C2C, "size_check_cell": _NO_C2C, "runner_sizecheck": _NO_C2C,
-           "band_state_cell": "has been replaced by distort_cell: C4 and C5 work in the electronic "
-                              "cell for every charge state of every survivor (distort_cell : "
-                              "electronic, the default), band states included",
+           "band_state_cell": "has been removed: C4-C6 work in the screening cell for every "
+                              "charge state of every survivor, band states included",
+           "decay_length_multiple": _NO_FLOOR, "electronic_depth": _NO_FLOOR,
+           "distort_cell": "has been removed: C4-C6 always work in the screening cell, and C8 "
+                           "chooses the electronic cell after C6, from C7's measurement",
            "model_hybrid_fraction": _NO_MODEL, "runner_hybrid": _NO_MODEL,
            "runner_dataset": _NO_MODEL, "runner_check": _NO_MODEL,
            **{k: _NO_MODEL for k in ("model", "model_hybrid", "hybrid_cell", "hybrid_param",
@@ -5688,8 +5698,8 @@ def read_project(path, run_path):
         if key.startswith("runner_") and key not in known:
             die(f"{name}: there is no {key}: the runner blocks are runner_host (all of phase A's "
                 "CASTEP steps, and the competing phases of E1.1), runner_screen (C2, C3, "
-                "C5, C6, C7: the screening settings), "
-                "runner_production (C8, D1, D2, F1, F2: the production settings), for one step "
+                "C5, C6, C7, C9: the screening settings), "
+                "runner_production (C10, D1, D2, F1, F2: the production settings), for one step "
                 + ", ".join(f"runner_{s}" for s in RUNNER_STEPS if s not in RUNNER_GROUPS)
                 + ", and for the MACE jobs of B2, C1 or C4 runner_scan, runner_prerelax or "
                 "runner_distort")
@@ -5781,7 +5791,7 @@ def read_project(path, run_path):
     for key in ("pair_max_distance", "scan_tol", "scan_edge_tol", "band_spread_tol",
                 "configuration_margin", "converge_tol", "mace_fmax", "excite_min",
                 "validate_tol", "lineshape_sigma", "lineshape_gamma", "lineshape_amplitude",
-                "lineshape_delta", "decay_length_multiple", "ref_kspacing_factor"):
+                "lineshape_delta", "ref_kspacing_factor"):
         if getattr(s, key) is not None and getattr(s, key) <= 0:
             die(f"{name}: {key} must be greater than 0")
     for key in ("mace_threads", "mace_steps", "mace_pack", "mace_max_jobs", "validate_sizes",
@@ -5815,7 +5825,7 @@ def read_project(path, run_path):
         die(f"{name}: screen_coverage is the share of the candidates to be screened that the "
             "screening cell must take at their converged size (B2): greater than 0 and at most 1")
     if s.screen_min_image is not None and s.screen_min_image < 0:
-        die(f"{name}: screen_min_image can't be negative (0 switches the Gamma-only floor off)")
+        die(f"{name}: screen_min_image can't be negative (0: no floor)")
     s.converge_kgrids = kgrid_list(name, s.converge_kgrid_min, s.converge_kgrid_max,
                                    s.converge_kgrid_step)
     if s.excite_window and s.excite_window[0] >= s.excite_window[1]:
@@ -5826,7 +5836,7 @@ def read_project(path, run_path):
     if s.lineshape_temperature < 0 or s.lineshape_displacements < 0 or s.lineshape_host < 0:
         die(f"{name}: lineshape_temperature, lineshape_displacements and lineshape_host can't be "
             "negative")
-    compliance(s.elastic_constants)                # a bad block stops now, not at C8
+    compliance(s.elastic_constants)                # a bad block stops now, not at C10
     return s, raw, runner, blocks, mace_blocks
 
 
@@ -5882,7 +5892,8 @@ class Project:
                 "distortions, searched with MACE; its folders are left as they are)")
         if old_layout(self.dir) and not getattr(cl, "migrate", False):
             die(f"{self.dir} was made by an older dwf.py, from when phase D held the ground and "
-                "excited states (D1-D5's model, D6 rank, D7 excite, D8 validate: now C6-C8) and "
+                "excited states (D1-D5's model, D6 rank, D7 excite, D8 validate: now C6, C9 "
+                "and C10) and "
                 "production, thermodynamics and lineshapes were phases E, F and G. Once none of "
                 f"its jobs from D6 on are queued or running, run  python3 dwf.py {path.stem} "
                 "--migrate  to move its folders to the new layout (C3 to C6 run again, after the "
@@ -6469,7 +6480,7 @@ def old_layout(d):
 
 # --migrate: brings a work directory made while phase D held the ground and excited states
 # (old_layout) up to date, unless a step from C6 on (or one of D1-D5) is still running (its jobs
-# may be queued: it should finish with the dwf.py that started it). Moves C6's, C7's and C8's jobs
+# may be queued: it should finish with the dwf.py that started it). Moves C6's, C9's and C10's jobs
 # and structures (OLD_D_PATHS) from D_states/ to C_screen/, and their results from
 # D_states/results.json to C_screen/results.json; renames E_production/ to D_production/,
 # F_thermo/ to E_thermo/ and G_lineshape/ to F_lineshape/ (OLD_PHASE_DIRS). The paths in every
@@ -6625,10 +6636,10 @@ def move_old_phases(p):
 # A project's two files: --example, and --split for an older dwf.py's one
 # --------------------------------------------------------------------------
 # What an older dwf.py's step labels are now, for the comments --split keeps: C4 and C5 are
-# C4 and C5 still (distort, drelax), D6-D8 became C6-C8, and E, F and G became D, E and F
+# C4 and C5 still (distort, drelax), D6-D8 became C6, C9 and C10, and E, F and G became D, E and F
 # (their phase folders too), with E1-E3 now E2-E4 (E1 is the competing phases at the production
 # settings); D1-D5 were removed, and their mentions become 'old D1' and so on.
-OLD_LABELS = {"D6": "C6", "D7": "C7", "D8": "C8", "E1": "D1", "E2": "D2", "F1": "E2",
+OLD_LABELS = {"D6": "C6", "D7": "C9", "D8": "C10", "E1": "D1", "E2": "D2", "F1": "E2",
               "F2": "E3", "F3": "E4", "G1": "F1", "G2": "F2"}
 OLD_PHASES = {"D": "C", "E": "D", "F": "E", "G": "F"}
 OLD_FOLDERS = {"D_states": "C_screen", **OLD_PHASE_DIRS}
@@ -6765,7 +6776,8 @@ def split_project(path):
     for out, other, body in ((outs[0], outs[1], params), (outs[1], outs[0], run)):
         note = (f"Made by dwf.py --split from {path.name} ({time.strftime('%Y-%m-%d')}), whose "
                 f"other half is {other.name}. The comments' step labels are this dwf.py's: "
-                "D6-D8 are now C6-C8, phases E, F and G are now D, E and F, and E's steps are "
+                "D6, D7 and D8 are now C6, C9 and C10, phases E, F and G are now D, E and F, "
+                "and E's steps are "
                 "E2-E4. D1-D5 (the ground-state model) were removed: the comments call them old "
                 "D1 to old D5.")
         if dropped:
@@ -7255,7 +7267,8 @@ def build_defect(prim, P, comps, label="defect"):
 
 # The pristine supercell P x (primitive cell), without the site labels build_supercell adds.
 #   Called by: run_screen_jobs(), step_distort(), step_excite(), step_filter(), step_lineshape(),
-#              step_relaxations(), step_screen(), step_validate(), step_zpl(), validate_gamma()
+#              step_relaxations(), step_screen(), step_spread(), step_validate(), step_zpl(),
+#              validate_gamma()
 #   Calls:     build_supercell()
 def host_supercell(prim, P):
     atoms = build_supercell(prim, P)
@@ -7355,8 +7368,7 @@ def common_atoms(v1, syms1, v2, syms2, radius):
 # distance, the region the two cells describe in the same way. Works for any host and any pair of
 # supercells of it. Returns (Atoms, info) as build_defect does. field: the source's
 # displacement_field, when it is known already (B2 carries one structure into many sizes).
-#   Called by: big_cell(), into_cell(), step_distort(), step_prerelax(), step_scan(),
-#              step_validate()
+#   Called by: big_cell(), into_cell(), step_prerelax(), step_scan(), step_validate()
 #   Calls:     build_defect(), common_atoms(), displacement_field(), min_image()
 def carry_over(prim, comps, src_P, src_atoms, dst_P, radius=None, label="defect", field=None):
     ideal, _, u, v = field or displacement_field(prim, comps, src_P, src_atoms, label)
@@ -7392,9 +7404,9 @@ def same_basin(prim, comps, P1, atoms1, P2, atoms2, label="defect"):
 # Reads a CASTEP .bands file: k-points, weights, eigenvalues (eV, [spin][k-point][band]), the
 # electrons in each spin channel (one number, the total, when the calculation is not spin-
 # polarised) and the Fermi energies (eV).
-#   Called by: band_state_test(), edge_states(), job_summary(), run_screen_jobs(), step_bands(),
-#              step_choose(), step_excite(), step_formation(), step_relaxations(), step_screen(),
-#              step_zpl()
+#   Called by: band_state_test(), edge_states(), job_summary(), level_spread(), run_screen_jobs(),
+#              step_bands(), step_choose(), step_excite(), step_formation(), step_relaxations(),
+#              step_screen(), step_spread(), step_zpl()
 def read_bands(path):
     lines = Path(path).read_text().splitlines()
 
@@ -7432,7 +7444,8 @@ def read_bands(path):
 # then how many bands) one record of orbital weights per band. Returns {'species', 'rank', 'l'
 # (per orbital), 'kpts', 'weights': [k][spin] -> array (bands x orbitals)}, or None if the file is
 # missing or not in this form.
-#   Called by: band_state_test(), dscf_result(), edge_states(), step_excite(), step_zpl()
+#   Called by: band_state_test(), dscf_result(), edge_states(), level_spread(), step_excite(),
+#              step_zpl()
 def read_pdos_weights(path):
     path = Path(path)
     if not path.exists():
@@ -7476,8 +7489,8 @@ def read_pdos_weights(path):
 # atom's weight the sum over its orbitals (an atom is a species number and rank). About 1 to 10 for
 # a state on a defect and its neighbours; about the number of atoms of the elements a band is made
 # of (half the cell for a rock-salt band) for a host state. Returns [spin] -> array (bands).
-#   Called by: band_state_test(), dscf_result(), edge_states(), step_excite(), step_zpl(),
-#              zpl_bands_ok()
+#   Called by: band_state_test(), dscf_result(), edge_states(), level_spread(), step_excite(),
+#              step_zpl(), zpl_bands_ok()
 def participation(pw, k=0):
     keys = np.array(list(zip(pw["species"], pw["rank"])))
     _, atom = np.unique(keys, axis=0, return_inverse=True)
@@ -7508,7 +7521,8 @@ def occupied_bands(b):
 
 # The valence band maximum and conduction band minimum (eV) of an insulator's .bands: the highest
 # occupied and lowest empty eigenvalue over all k-points and spins.
-#   Called by: run_screen_jobs(), step_bands(), step_excite(), step_relaxations(), step_screen()
+#   Called by: run_screen_jobs(), step_bands(), step_excite(), step_relaxations(), step_screen(),
+#              step_spread()
 #   Calls:     occupied_bands()
 def band_edges(b):
     occ = occupied_bands(b)
@@ -8282,7 +8296,7 @@ def write_json(path, data):
 #              step_corrections(), step_distort(), step_electronic(), step_excite(), step_filter(),
 #              step_formation(), step_generate(), step_interest(), step_limits(), step_lineshape(),
 #              step_phases(), step_prerelax(), step_rank(), step_ref_phases(), step_relaxations(),
-#              step_scan(), step_validate(), step_zpl()
+#              step_scan(), step_spread(), step_validate(), step_zpl()
 def format_table(header, rows, title=""):
     cells = [[("" if v is None else (f"{v:.4f}" if isinstance(v, float) else str(v)))
               for v in r] for r in rows]
@@ -8312,7 +8326,8 @@ def counts(atoms):
 
 # The tag of a charge state in job names (which can't hold + or -): q0, qp1, qm1, ...
 #   Called by: step_ccd(), step_distort(), step_excite(), step_filter(), step_lineshape(),
-#              step_rank(), step_relaxations(), step_screen(), step_validate(), step_zpl()
+#              step_rank(), step_relaxations(), step_screen(), step_spread(), step_validate(),
+#              step_zpl()
 def qtag(q):
     return "q0" if q == 0 else f"q{'p' if q > 0 else 'm'}{abs(q)}"
 
@@ -9677,7 +9692,7 @@ def add_cell(ladder, rec):
 
 
 # The size ladder: the supercell for each of scan_lengths (size_matrix), each supercell once,
-# smallest first. B2 scans it, B3 picks the screening cell and B4 the electronic cell from it. doped
+# smallest first. B2 scans it, B3 picks the screening cell and C8 the electronic cell from it. doped
 # takes seconds to find each cell, so the ladder is kept in B_candidates/ladder.json for the same
 # host cell, lengths and transform (and doped there or not).
 #   Called by: step_scan()
@@ -10021,47 +10036,10 @@ def band_masses(b, prim):
 # Whether a k-point of the primitive cell (fractional) folds onto Gamma of the supercell P x
 # (primitive cell): its coordinates in the supercell's reciprocal lattice, k P^T, are whole
 # numbers.
-#   Called by: edge_folding(), step_choose()
+#   Called by: edge_folding()
 def folds_to_gamma(k, P):
     f = np.asarray(k, float) @ np.asarray(P, float).T
     return bool(np.allclose(f, np.rint(f), atol=1e-4))
-
-
-# The Gamma-only floor (B3, B4): the shortest image distance a supercell needs for Gamma-point
-# runs to see a defect's levels as an isolated defect has them. A level E_b inside the gap
-# decays away from the defect as exp(-r/xi), with 1/xi^2 = (2 m*/hbar^2) E_b (1 - E_b/E_g) in a
-# two-band (Kane) model; neighbouring images overlap, and the level spreads into a band, unless
-# they are several xi apart. The floor is decay_length_multiple xi (default 4) of the shallowest
-# level that counts as deep (E_b = deep_level_margin), for the lighter of the hole and electron
-# masses (band_masses) and A2.2's gap. At Gamma the overlap makes a level that deep look deeper
-# than it is: by about 10% at 4 xi, 19% at 3.5 and 33% at 3 (an s-like level with no core, 12
-# nearest images; more for a level with a broad core, less for a compact one), and deeper levels
-# by much less. screen_min_image instead, if given (0: no floor). Returns {'L', 'source', ...}
-# or None (no floor, or the masses couldn't be found: a warning says to set screen_min_image).
-# depth: the level's depth E_b instead (B4's electronic_depth; screen_min_image is then ignored).
-#   Called by: step_choose(), step_electronic()
-def gamma_floor(p, masses, depth=None):
-    if depth is None and p.s.screen_min_image is not None:
-        return ({"L": p.s.screen_min_image, "source": "screen_min_image"}
-                if p.s.screen_min_image > 0 else None)
-    eb, eg = (p.s.deep_level_margin if depth is None else depth), p.out("bands")["gap"]
-    if eb >= eg:
-        log(f"note: no Gamma-only floor: a level {eb:g} eV deep is not inside the gap")
-        return None
-    best = None
-    for edge, what in (("vbm", "holes"), ("cbm", "electrons")):
-        m = masses[edge]["mass"]
-        if m:
-            xi = 1 / math.sqrt(m * eb * (1 - eb / eg) / HB2M)
-            if best is None or xi > best["xi"]:
-                best = {"L": round(p.s.decay_length_multiple * xi, 2), "xi": round(xi, 3),
-                        "mass": m, "edge": edge, "carrier": what, "E_b": eb,
-                        "gap": round(eg, 4), "source": "band masses"}
-    if best is None:
-        log("WARNING: the effective masses could not be found from A2.2's band edges (its "
-            "k-point grid may be too coarse), so there is no Gamma-only floor: set "
-            "screen_min_image (Ang; B3) or electronic_cell (B4) to give the size")
-    return best
 
 
 # configuration_margin's cut, made in B3 from B2's MACE energies so that the screening cell is
@@ -10102,34 +10080,45 @@ def configuration_cut(p, cands, conv, ladder):
     return cut, compared
 
 
-# B3: the screening cell, which every candidate in C1-C3 is built in.
+# B3: the screening cell, which every candidate in C1-C6 is built in.
 # First configuration_margin's cut (configuration_cut, on B2's MACE energies): the cell is sized
 # for the candidates that survive it, and C1 leaves the others out. Then supercell if given (n x
-# transform, or the most compact cell for a length); otherwise the smallest size of the ladder by
-# which screen_coverage of the candidates to be screened have converged (B2), and at least the
-# Gamma-only floor (gamma_floor), with what set it and, when the cut made it smaller, the cell it
-# would have been. The others are screened in it all the same, missing some of their relaxation:
-# coverage_table gives, for each size, how many have converged by it and what the rest miss in it,
-# and the candidates screened in a cell smaller than their converged size are listed with what they
-# miss (above). A survivor B2's size scan didn't converge (re-seeded or not, or with too few sizes
-# for the test) is dropped, with scan_unconverged : drop (the default): C1 leaves it out, as it
-# does a cut one, and it isn't counted; with largest it is screened, and counts as needing the
-# largest size. (With supercell, the scan is only reported and nothing is dropped.) A floor beyond
-# the ladder gets a cell of its own, added to the ladder. Also says whether A2.2's band edges fold
-# onto Gamma of this cell (folds_to_gamma): if not, the Gamma-point screening sees a wider gap (C2
-# measures it); and how many surviving pairs are too far apart for it (fits), which C1 leaves out.
+# transform, or the most compact cell for a length); otherwise the smallest size of the ladder
+# that (1) screen_coverage of the candidates to be screened have converged by (B2), (2) is at least
+# screen_min_image, if given, and (3) folds every symmetry-equivalent k-point of both band edges
+# (A2.2's, band_masses) onto Gamma (edge_folding: each valley of an edge away from Gamma, e.g. the
+# three X points of a rock-salt conduction band), so that its Gamma-point runs see the semilocal
+# gap and a state near an edge can mix every valley. If no size of the ladder from there up folds
+# them, the most compact cells for longer lengths are tried, FOLD_STEP at a time, and the first
+# that folds them is added to the ladder. The table says what set it and, when the cut made it
+# smaller, the cell it would have been. The others are screened in it all the same, missing some
+# of their relaxation: coverage_table gives, for each size, how many have converged by it, what
+# the rest miss in it and whether it folds the band edges, and the candidates screened in a cell
+# smaller than their converged size are listed with what they miss (above). A survivor B2's size
+# scan didn't converge (re-seeded or not, or with too few sizes for the test) is dropped, with
+# scan_unconverged : drop (the default): C1 leaves it out, as it does a cut one, and it isn't
+# counted; with largest it is screened, and counts as needing the largest size. (With supercell,
+# the scan is only reported, nothing is dropped, and a cell that doesn't fold every band-edge
+# k-point gets a warning.) Also says how many surviving pairs are too far apart for the cell
+# (fits), which C1 leaves out. How far the defects' states overlap their periodic images is
+# measured on the survivors (C7), and sizes the electronic cell (C8).
 #   Called by: main() (step B3)
 #   Calls:     Project.host(), add_cell(), band_masses(), cell_record(), configuration_cut(),
-#              coverage_table(), fits(), folds_to_gamma(), format_table(), gamma_floor(),
-#              ladder_table(), read_bands(), size_matrix()
+#              coverage_table(), edge_folding(), fits(), format_table(), ladder_table(),
+#              read_bands(), size_matrix()
 def step_choose(p):
     prim = p.host()
     scan = p.out("scan")
     cands = p.out("generate")["candidates"]
     ladder = [dict(c) for c in scan["ladder"]]
     masses = band_masses(read_bands(p.dir / p.out("bands")["bands_file"]), prim)
-    floor = gamma_floor(p, masses)
+    floor = {"L": p.s.screen_min_image} if p.s.screen_min_image else None   # (yours, if given)
     conv, set_by = scan.get("candidates") or {}, None
+
+    # Whether a supercell folds every k-point of both band edges onto Gamma.
+    def folds_all(P):
+        return all(n == m for n, m in edge_folding(masses, P).values())
+
     cut, compared = configuration_cut(p, cands, conv, ladder)
     keep = {cid: r for cid, r in conv.items() if cid not in (cut or {})}
     top = ladder[-1]                         # B2's largest size
@@ -10157,9 +10146,8 @@ def step_choose(p):
                                             value if kind == "length" else None))
         why = f"supercell : {p.raw['supercell']}"
         if floor and cell["L"] < floor["L"] - 1e-6:
-            log(f"WARNING: B3: the supercell's images are {cell['L']:.2f} A apart, less than the "
-                f"Gamma-only floor ({floor['L']:.2f} A): the Gamma-point screening may see its "
-                "defect levels spread into bands")
+            log(f"WARNING: B3: the supercell's images are {cell['L']:.2f} A apart, less than "
+                f"screen_min_image ({floor['L']:.2f} A)")
     else:
         if not conv and not floor:
             die("B3 has nothing to choose the screening cell from: without the MACE scan (mace "
@@ -10167,7 +10155,8 @@ def step_choose(p):
                 "screen_min_image")
         # The size these candidates need: the smallest by which screen_coverage of them have
         # converged (the k-th smallest of their sizes, k their number times screen_coverage,
-        # rounded up), or the floor if that is bigger; and what sets it ('coverage' or 'floor').
+        # rounded up), or screen_min_image if that is bigger; and what sets it ('coverage' or
+        # 'floor'). The cell is then the first size from there up that folds the band edges.
         def needed(rs):
             ns = sorted(need_of(r) for r in rs.values())
             need = ns[max(math.ceil(p.s.screen_coverage * len(ns) - 1e-9), 1) - 1] if ns else 0.0
@@ -10182,38 +10171,52 @@ def step_choose(p):
             if need_all > need + 1e-6:
                 big = next((c for c in ladder if c["L"] >= need_all - 1e-6), None)
                 without = big["tag"] if big else f"{need_all:.2f} A"
-        cell = next((c for c in ladder if c["L"] >= need - 1e-6), None)
+        first = next((c for c in ladder if c["L"] >= need - 1e-6), None)
+        cell = next((c for c in ladder if c["L"] >= need - 1e-6 and folds_all(c["matrix"])),
+                    None)
         if cell is None:
-            log(f"note: B3: the Gamma-only floor ({need:.2f} A) is beyond the ladder (up to "
-                f"{ladder[-1]['L']:.2f} A): the screening cell is made for it")
-            cell = add_cell(ladder, cell_record(prim, size_matrix(p, prim, ["length", need]),
-                                                need))
+            L = max(need, ladder[-1]["L"])
+            for _ in range(FOLD_TRIES + 1):
+                rec = cell_record(prim, size_matrix(p, prim, ["length", L]), L)
+                if rec["L"] >= need - 1e-6 and folds_all(rec["matrix"]):
+                    cell = add_cell(ladder, rec)
+                    break
+                L += FOLD_STEP
+            if cell is None:
+                die(f"B3: no supercell up to {L:.1f} A folds every band-edge k-point onto Gamma: "
+                    "give supercell, or a transform whose cells fold them (e.g. cubic cells for "
+                    "a rock-salt host)")
+            log(f"note: B3: no size of the ladder from {need:.2f} A up folds every band-edge "
+                f"k-point onto Gamma: the screening cell is the most compact that does, "
+                f"{cell['tag']} ({cell['L']:.2f} A), added to the ladder")
         if set_by == "floor":
-            why = f"the Gamma-only floor, {floor['L']:.2f} A"
+            why = f"screen_min_image, {floor['L']:.2f} A"
         else:
             n_by = sum(need_of(r) <= cell["L"] + 1e-6 for r in keep.values())
             why = (f"{n_by} of the {len(keep)} candidates to be screened, "
                    f"{100 * n_by / len(keep):.1f}%, converged by it; screen_coverage "
                    f"{p.s.screen_coverage:g}")
-    fold = {e: any(folds_to_gamma(k, cell["matrix"]) for k in masses[e]["k"])
-            for e in ("vbm", "cbm")}
-    if not all(fold.values()):
-        log("WARNING: B3: " + " and ".join(e.upper() for e, ok in fold.items() if not ok)
-            + " of the host (A2.2) don't fold onto Gamma of the screening cell, so the Gamma-point "
-            "screening sees a wider gap and may misjudge levels near the edges (C2 measures it)")
+        if first is None or cell["matrix"] != first["matrix"]:
+            why = (f"the first size from {need:.2f} A up that folds every band-edge k-point onto "
+                   f"Gamma; {why}")
+            set_by = "folding"
+    fold = edge_folding(masses, cell["matrix"])
+    if not folds_all(cell["matrix"]):
+        log("WARNING: B3: the screening cell doesn't fold every band-edge k-point onto Gamma ("
+            + ", ".join(f"{e.upper()} {n} of {m}" for e, (n, m) in fold.items()) + "), so its "
+            "Gamma-point runs see a wider gap and miss some valleys of the band edges (C2 "
+            "measures the gap)")
     rows = [[e.upper(), " ".join(f"{x:.3f}" for x in masses[e]["k"][0]), masses[e]["energy"],
-             masses[e]["mass"], "yes" if fold[e] else "NO"] for e in ("vbm", "cbm")]
+             masses[e]["mass"], f"{fold[e][0]} of {fold[e][1]}"] for e in ("vbm", "cbm")]
     table = (ladder_table(ladder, f"The screening cell: {cell['tag']} ({why})", cell["tag"])
-             + "\n" + format_table(["edge", "k (fractional)", "E/eV", "m*/m_e", "folds to Gamma"],
-                                   rows, "Band edges (A2.2) and their effective masses")
-             + (f"\nGamma-only floor: {floor['L']:.2f} A ("
-                + (f"decay_length_multiple {p.s.decay_length_multiple:g} x the decay length "
-                   f"{floor['xi']:.2f} A of a level {floor['E_b']:g} eV from the band edge of the "
-                   f"{floor['carrier']}, m* {floor['mass']:.3g} m_e, gap {floor['gap']:.2f} eV)"
-                   if floor["source"] == "band masses" else "screen_min_image)") + "\n"
-                if floor else "\nGamma-only floor: none\n"))
+             + "\n" + format_table(["edge", "k (fractional)", "E/eV", "m*/m_e",
+                                    "k-points at Gamma"], rows,
+                                   "Band edges (A2.2), their effective masses and how many of "
+                                   "each edge's symmetry-equivalent k-points fold onto Gamma of "
+                                   "the screening cell")
+             + (f"\nscreen_min_image: {floor['L']:.2f} A\n" if floor else "\n"))
     sizes, above = coverage_table(p, scan["ladder"], keep, cands, cell, floor, need_of,
-                                  len(dropped))
+                                  len(dropped), folds_all)
     if sizes:
         table += "\n" + sizes
     if above:
@@ -10276,8 +10279,9 @@ def step_choose(p):
                         "size (listed in summary.txt)" if above else "")}
 
 
-# B3's table of the sizes the screening cell could be (screen_coverage): for each size of B2's
-# ladder from the Gamma-only floor up, how many of the candidates to be screened (keep) have
+# B3's table of the sizes the screening cell could be (screen_coverage): for each size of the
+# ladder (B2's, and a folding cell B3 added) from screen_min_image up, whether it folds every
+# band-edge k-point onto Gamma (folds_all), how many of the candidates to be screened (keep) have
 # converged by it (need_of), and the relaxation energy R (MACE) each of the others misses in it, as
 # it is screened there all the same: R in the size it needs less R in this one. With the cost of
 # each size next to the chosen cell's ((atoms ratio)^3, plane-wave DFT's scaling for big cells),
@@ -10289,7 +10293,7 @@ def step_choose(p):
 # candidates screened in the chosen cell although they need a bigger one).
 #   Called by: step_choose()
 #   Calls:     fits(), format_table()
-def coverage_table(p, sizes, keep, cands, cell, floor, need_of, ndropped):
+def coverage_table(p, sizes, keep, cands, cell, floor, need_of, ndropped, folds_all):
     if not keep or not any(r.get("sizes") for r in keep.values()):
         return "", {}
     R = {cid: {x["tag"]: x["E_relax"] for x in r["sizes"]} for cid, r in keep.items()}
@@ -10309,6 +10313,7 @@ def coverage_table(p, sizes, keep, cands, cell, floor, need_of, ndropped):
                      for cid, m in miss.items()}
         m = list(miss.values())
         rows.append([c["tag"] + (" <-" if here else ""), f"{c['L']:.2f}", c["natoms"],
+                     "yes" if folds_all(c["matrix"]) else "no",
                      f"{(c['natoms'] / cell['natoms']) ** 3:.2f}", len(held),
                      f"{100 * len(held) / n:.1f}", len(m),
                      f"{np.median(m):.2f}" if m else "", f"{max(m):.2f}" if m else "",
@@ -10317,7 +10322,8 @@ def coverage_table(p, sizes, keep, cands, cell, floor, need_of, ndropped):
         return "", {}
     title = (f"The sizes the screening cell could be (screen_coverage {p.s.screen_coverage:g}; "
              + (f"supercell : {p.raw['supercell']} sets it" if p.s.supercell else
-                "the smallest from the Gamma-only floor up by which that share has converged")
+                "the smallest that folds every band-edge k-point onto Gamma and by which that "
+                "share has converged" + (", from screen_min_image up" if floor else ""))
              + f"): of the {n} candidates to be screened (those configuration_margin's cut kept"
              + (f", less the {ndropped} scan_unconverged : drop dropped" if ndropped else "")
              + "), how many have converged by each size in B2's size scan, and how many haven't "
@@ -10325,7 +10331,8 @@ def coverage_table(p, sizes, keep, cands, cell, floor, need_of, ndropped):
              "between it and the size they need: their converged size (the largest, for one B2 "
              "didn't converge; negative where this size relaxes it more), the median, the "
              "largest and how many miss more than hull_margin "
-             f"({p.s.hull_margin:g} eV). cost: the size's atoms over the screening cell's, cubed "
+             f"({p.s.hull_margin:g} eV). folds: whether it folds every band-edge k-point onto "
+             "Gamma (A2.2's band edges). cost: the size's atoms over the screening cell's, cubed "
              "(roughly how a plane-wave run's cost grows); too far apart: pairs C1 would leave "
              "out, as more than half the size's image distance apart")
     ceiling = sizes[-(SCAN_CONFIRM + 1) if p.s.scan_test == "line" else -2]
@@ -10338,103 +10345,22 @@ def coverage_table(p, sizes, keep, cands, cell, floor, need_of, ndropped):
                f": the {nunconv} it didn't converge count as needing the largest size" if nunconv
                else ", and it converged every one")
             + "\n")
-    return format_table(["size", "L/A", "atoms", "cost", "converged by it", "%", "not yet",
-                         "R missed median/eV", "largest/eV", "over hull_margin",
+    return format_table(["size", "L/A", "atoms", "folds", "cost", "converged by it", "%",
+                         "not yet", "R missed median/eV", "largest/eV", "over hull_margin",
                          "too far apart"], rows, title) + note, above
 
 
 # How many of each band edge's symmetry-equivalent k-points (its star, band_masses) fold onto
 # Gamma of the supercell P x (primitive cell): {'vbm': [folded, of], 'cbm': [folded, of]}.
-#   Called by: step_electronic()
+#   Called by: step_choose(), step_electronic(), step_spread()
 #   Calls:     folds_to_gamma()
 def edge_folding(masses, P):
     return {e: [sum(folds_to_gamma(k, P) for k in masses[e]["k"]), len(masses[e]["k"])]
             for e in ("vbm", "cbm")}
 
 
-# B4: the electronic cell, the supercell the survivors move into after C3 and every judgement of a
-# defect's electronic structure is made in: C4-C6's distortions (distort_cell), C7's excited
-# states, D's production runs, and so E and F (C1-C3, which screen every candidate, stay in the
-# screening cell, where they cost least). The screening cell (B3) is sized for the relaxation
-# (B2) and for levels at least deep_level_margin inside the gap; at the semilocal level many levels
-# sit closer to the band edges than that, and a Gamma-point run only sees the host states whose
-# k-points fold onto its Gamma. So the electronic cell is the smallest size of the ladder, from the
-# screening cell up, that (1) folds EVERY symmetry-equivalent k-point of both band edges onto Gamma
-# (edge_folding: each valley of an edge away from Gamma, e.g. the three X points of a rock-salt
-# conduction band, so a shallow state can mix all of them), and (2) meets the Gamma-only floor for
-# a level electronic_depth deep (gamma_floor: decay_length_multiple times its decay length, as in
-# B3). If no size of the ladder does, the most compact cells for longer lengths (ELECTRONIC_STEP
-# at a time) are tried. electronic_cell : screening uses the screening cell; electronic_cell : n
-# or a length (e.g. 20 ang) gives the cell (with a warning if it doesn't fold every k-point). The
-# table gives each cell's folding ("1 of 3" means only one valley of that edge is seen at Gamma)
-# and the floor.
-#   Called by: main() (step B4)
-#   Calls:     Project.host(), add_cell(), cell_record(), edge_folding(), format_table(),
-#              gamma_floor(), size_matrix()
-def step_electronic(p):
-    prim, choose = p.host(), p.out("choose")
-    ladder, idx, masses = [dict(c) for c in choose["ladder"]], choose["index"], choose["masses"]
-
-    # Whether a supercell folds every k-point of both band edges onto Gamma.
-    def folds_all(P):
-        return all(n == m for n, m in edge_folding(masses, P).values())
-
-    floor = gamma_floor(p, masses, depth=p.s.electronic_depth)
-    setting = p.s.electronic_cell
-    if setting and setting[0] == "screening":
-        cell, why = ladder[idx], "electronic_cell : screening"
-    elif setting:
-        cell = add_cell(ladder, cell_record(prim, size_matrix(p, prim, setting),
-                                            setting[1] if setting[0] == "length" else None))
-        why = f"electronic_cell : {p.raw['electronic_cell']}"
-    else:
-        need = max(ladder[idx]["L"], floor["L"] if floor else 0.0)
-        cell = next((c for c in ladder[idx:] if c["L"] >= need - 1e-6
-                     and folds_all(c["matrix"])), None)
-        if cell is None:
-            L = max(need, ladder[-1]["L"])
-            for _ in range(ELECTRONIC_TRIES):
-                L += ELECTRONIC_STEP
-                rec = cell_record(prim, size_matrix(p, prim, ["length", L]), L)
-                if rec["L"] >= need - 1e-6 and folds_all(rec["matrix"]):
-                    cell = add_cell(ladder, rec)
-                    break
-            if cell is None:
-                die(f"B4: no supercell up to {L:.1f} A folds every band-edge k-point onto Gamma; "
-                    "give electronic_cell (a size, or 'screening')")
-        why = ("the smallest that folds every band-edge k-point onto Gamma"
-               + (f" and is at least the Gamma-only floor {floor['L']:.2f} A (a level "
-                  f"{floor['E_b']:g} eV deep)" if floor else ""))
-    fold = edge_folding(masses, cell["matrix"])
-    fold_s = edge_folding(masses, ladder[idx]["matrix"])
-    if not folds_all(cell["matrix"]):
-        log("WARNING: B4: the electronic cell doesn't fold every band-edge k-point onto Gamma ("
-            + ", ".join(f"{e.upper()} {n} of {m}" for e, (n, m) in fold.items()) + "), so "
-            "Gamma-point runs miss some valleys of the band edges")
-    if floor and cell["L"] < floor["L"] - 1e-6:
-        log(f"WARNING: B4: the electronic cell's images are {cell['L']:.2f} A apart, less than "
-            f"the Gamma-only floor for a level {floor['E_b']:g} eV deep ({floor['L']:.2f} A)")
-    rows = [[name, c["tag"], c["natoms"], c["L"]]
-            + [f"{n} of {m}" for n, m in edge_folding(masses, c["matrix"]).values()]
-            for name, c in (("screening (B3)", ladder[idx]), ("electronic (B4)", cell))]
-    table = format_table(["cell", "size", "atoms", "L/A", "VBM points at Gamma",
-                          "CBM points at Gamma"], rows,
-                         f"The electronic cell: {cell['tag']} ({why}); each band edge's "
-                         "symmetry-equivalent k-points that fold onto Gamma")
-    if floor:
-        table += (f"\nGamma-only floor: {floor['L']:.2f} A (decay_length_multiple "
-                  f"{p.s.decay_length_multiple:g} x the decay length {floor['xi']:.2f} A of a "
-                  f"level {floor['E_b']:g} eV from the band edge of the {floor['carrier']}, m* "
-                  f"{floor['mass']:.3g} m_e, gap {floor['gap']:.2f} eV)\n")
-    return {"matrix": cell["matrix"], "natoms": cell["natoms"], "L": cell["L"],
-            "tag": cell["tag"], "fold": fold, "fold_screening": fold_s, "floor": floor,
-            "why": why, "same": cell["matrix"] == ladder[idx]["matrix"], "_table": table,
-            "_note": f"{cell['tag']}: {cell['natoms']} atoms, images {cell['L']:.2f} A apart "
-                     f"({why})"}
-
-
 # ==========================================================================================
-# PHASE C: SCREENING, GROUND AND EXCITED STATES (flowchart C1-C8)
+# PHASE C: SCREENING, GROUND AND EXCITED STATES (flowchart C1-C10)
 # ==========================================================================================
 # The candidates (B1) and the screening cell (B3): (candidates by id, primitive host, matrix).
 #   Called by: step_distort(), step_filter(), step_prerelax(), step_screen()
@@ -10446,7 +10372,7 @@ def screen_setup(p):
 # The .param keywords of the screening runs: screen_cutoff, screen_max_steps and
 # %block screen_overrides.
 #   Called by: excite_job(), run_screen_jobs(), screen_bulk(), screen_job(), step_excite(),
-#              step_screen()
+#              step_screen(), step_spread()
 def screen_overrides(p):
     o = {"geom_max_iter": p.s.screen_max_steps}
     if p.s.screen_cutoff:
@@ -10458,7 +10384,8 @@ def screen_overrides(p):
 # A screening or distortion job for one structure in charge state q, starting with spin S
 # (spin_polarized, spin : S, and SPIN=S on the anchor atom when there is one): a Gamma-point
 # relaxation without symmetry, with the screening keywords.
-#   Called by: excite_job(), run_screen_jobs(), step_excite(), step_filter(), step_screen()
+#   Called by: excite_job(), run_screen_jobs(), step_excite(), step_filter(), step_screen(),
+#              step_spread()
 #   Calls:     screen_overrides()
 def screen_job(p, name, atoms, info, q, S):
     a = atoms.copy()
@@ -10478,13 +10405,13 @@ def screen_job(p, name, atoms, info, q, S):
 # correction (finite_basis_corr : 0: its extra SCFs at lower cut-offs only correct the stress, which
 # a fixed cell doesn't use, and the corrected total energy, which nothing reads). A relaxation that
 # runs out of time carries on from its last geometry step instead of a .check (restart). C5, C6,
-# C7 and the production runs keep theirs: their restarts and C7's excited states start from them.
+# C9 and the production runs keep theirs: their restarts and C9's excited states start from them.
 SCREEN_LEAN = {"write_checkpoint": "none", "write_cst_esp": "false", "finite_basis_corr": "0"}
 
 
 # A job (screen_job's, or the pristine cell's) with SCREEN_LEAN under its own .param keywords:
 # %block screen_overrides, already in them, can set any of these itself.
-#   Called by: step_filter(), step_screen()
+#   Called by: step_filter(), step_screen(), step_spread()
 def lean(job):
     job["overrides"] = dict(SCREEN_LEAN, **job["overrides"])
     return job
@@ -11078,7 +11005,7 @@ def band_state_test(p, r, calc, nat, host):
 # (require_bound: the components must have been screened too) - each met by at least one stable
 # charge state. Arrangements that relaxed into the same structure as a lower one of their group in
 # every charge state both have (duplicates) are dropped too. With excite : true, native defects
-# (is_native) skip the property filters (C7 passes them on to D whatever their excited states, for
+# (is_native) skip the property filters (C9 passes them on to D whatever their excited states, for
 # E), but not the hull or the duplicates.
 # The charge states each survivor carries on (distort_charges): relevant (the default) - its stable
 # ones, its other bound ones whose line comes within charge_margin of its lowest somewhere in the
@@ -11396,7 +11323,8 @@ def neighbours_to_distort(comps, q, ox):
 # The final spin of a charge state's best screening run, as a starting spin with the right parity
 # for its electron count.
 #   Called by: step_ccd(), step_distort(), step_excite(), step_filter(), step_lineshape(),
-#              step_rank(), step_relaxations(), step_screen(), step_zpl(), validate_gamma()
+#              step_rank(), step_relaxations(), step_screen(), step_spread(), step_zpl(),
+#              validate_gamma()
 #   Calls:     electron_parity()
 def start_spin(atoms, q, spin):
     par = electron_parity(atoms, q)
@@ -11477,36 +11405,30 @@ def mace_minima(entries):
     return out
 
 
-# C4: the distortions, searched with MACE, in the cell C4 and C5 work in (distort_cell): by
-# default the electronic cell (B4), so that C1-C3, which screen every candidate, run in the small
-# screening cell while the survivors' ground states are searched for where their electronic
-# structure is judged. For each survivor and each of its charge states (charges from C3), its
-# screened structure in that charge state (or the nearest screened one) is carried into that cell
-# (carry_over: the defect rebuilt there, the atoms near it moved as in the screened structure, the
-# rest on their perfect-crystal sites; <name>_<cell tag>), which C5 relaxes there as it is: the
-# start every other structure has to beat. ShakeNBreak's distort_and_rattle then moves that charge
-# state's neighbours_to_distort nearest neighbours of each point the defect is distorted around
-# (distortion_centres: distort_around) in or out by each of distortions, and rattles the other
-# atoms (rattle_stdev, default 10% of the host bond length; rattle_dmin, 80%); with no neighbours
-# to distort it is only rattled. A defect distorted around more than one point gets c1, c2, ...
-# (its components, in order) in its structures' names. With mace (the default), every one of
-# these structures, of all the defect's charge states and the starts too, is relaxed with MACE,
-# the cell fixed (mace_relaxations: as jobs with mace_jobscript, %block runner_distort; their
-# files in C_screen/mace/). MACE ignores the charge, so they all lie on one energy surface: they
-# are pooled, those that relaxed into the same structure merged (mace_minima), and the
+# C4: the distortions, searched with MACE, in the screening cell (B3), where C5 and C6 work too:
+# the survivors' ground states are searched for where they were screened, and C7 and C8 then size
+# the electronic cell from what they found. For each survivor and each of its charge states
+# (charges from C3), its screened structure in that charge state (or the nearest screened one,
+# C2's run) is the start every other structure has to beat. ShakeNBreak's distort_and_rattle then
+# moves that charge state's neighbours_to_distort nearest neighbours of each point the defect is
+# distorted around (distortion_centres: distort_around) in or out by each of distortions, and
+# rattles the other atoms (rattle_stdev, default 10% of the host bond length; rattle_dmin, 80%);
+# with no neighbours to distort it is only rattled. A defect distorted around more than one point
+# gets c1, c2, ... (its components, in order) in its structures' names. With mace (the default),
+# every one of these structures, of all the defect's charge states and the starts too, is relaxed
+# with MACE, the cell fixed (mace_relaxations: as jobs with mace_jobscript, %block runner_distort;
+# their files in C_screen/mace/). MACE ignores the charge, so they all lie on one energy surface:
+# they are pooled, those that relaxed into the same structure merged (mace_minima), and the
 # distort_starts lowest distinct ones kept (<cid>_m1, _m2, ...), which C5 relaxes in CASTEP in
 # every charge state the defect carries (<cid>_<q>_m1, ...), beside its start. The charged
 # states' distortions (other neighbour counts) thus widen the search for all of them, at MACE's
-# cost. Without MACE (mace : false), C5 relaxes the distortions themselves, each in its own
-# charge state. The jobs carry the cell's matrix and tag, which end their names. With
-# distort_cell : screening, or when B4 chose the screening cell itself, the screened structures
-# are distorted where they are, and the screened runs (C2) are the starts (also relaxed with MACE
-# for the pool). The structures go to C_screen/structures/distortions/. The table lists each
-# defect's lowest MACE minima. None while MACE jobs run.
+# cost. Without MACE (mace : false), C5 relaxes the distortions themselves, each in its own charge
+# state. The structures go to C_screen/structures/distortions/. The table lists each defect's
+# lowest MACE minima. None while MACE jobs run.
 #   Called by: main() (step C4)
-#   Calls:     carry_over(), distortion_centres(), format_table(), host_supercell(), load_cell(),
-#              mace_minima(), mace_relaxations(), neighbours_to_distort(), oxidation_states(),
-#              qtag(), save_cell(), screen_setup(), start_spin()
+#   Calls:     distortion_centres(), format_table(), host_supercell(), load_cell(), mace_minima(),
+#              mace_relaxations(), neighbours_to_distort(), oxidation_states(), qtag(), save_cell(),
+#              screen_setup(), start_spin()
 def step_distort(p):
     try:
         from pymatgen.io.ase import AseAtomsAdaptor
@@ -11524,14 +11446,7 @@ def step_distort(p):
     bond = float(np.sort(host.get_all_distances(mic=True)[0])[1])
     stdev = p.s.rattle_stdev or 0.1 * bond
     dmin = p.s.rattle_dmin or 0.8 * bond
-    el = None
-    if p.s.distort_cell == "electronic":
-        el = p.out("electronic")
-        if el["same"]:
-            el = None                       # (the electronic cell is the screening cell)
-    end = f"_{el['tag']}" if el else ""
-    extra = {"matrix": el["matrix"], "cell": el["tag"]} if el else {}
-    where = f" in the electronic cell ({el['tag']})" if el else ""
+    end, extra, where = "", {}, ""            # (the screening cell: no cell tag in the names)
     jobs, pool, spins = [], {}, {}       # C5's jobs; each survivor's structures for MACE
     for s in survivors:
         cid = s["cand"]
@@ -11543,21 +11458,8 @@ def step_distort(p):
             atoms = load_cell(p, src["structure"])
             S = spins[(cid, q)] = start_spin(atoms, q, src["spin"] if src["q"] == q else None)
             info = defects[cid]
-            if el:
-                atoms, info = carry_over(prim, comps, P, atoms, np.array(el["matrix"]),
-                                         label=label)
-                atoms.set_initial_magnetic_moments(np.zeros(len(atoms)))
-                name = f"{cid}_{qtag(q)}{end}"
-                rel = save_cell(p, d / f"{name}.cell", atoms,
-                                f"{name}: {cands[cid]['name']}, q = {q:+d}, its screened "
-                                f"structure{where} (C4)")
-                jobs.append(dict({"name": name, "cand": cid, "q": q, "spin": S, "factor": None,
-                                  "neighbours": None, "around": None, "structure": rel,
-                                  "source": "screened, carried over"}, **extra))
-                pool[cid].append({"name": name, "structure": rel, "what": f"{q:+d} start"})
-            else:
-                pool[cid].append({"name": f"{cid}_{qtag(q)}_screened",
-                                  "structure": src["structure"], "what": f"{q:+d} screened"})
+            pool[cid].append({"name": f"{cid}_{qtag(q)}_screened",
+                              "structure": src["structure"], "what": f"{q:+d} screened"})
             nb = neighbours_to_distort(comps, q, ox)
             struct = AseAtomsAdaptor.get_structure(atoms)
             centres = distortion_centres(atoms, comps, info, p.s.distort_around, bond)
@@ -11628,8 +11530,7 @@ def step_distort(p):
             if len(minima) > shown:
                 rows.append([cid, "", "", "", "", "", f"{len(minima) - shown} more distinct "
                              "minima", ""])
-    cell = ({"tag": el["tag"], "matrix": el["matrix"]} if el else
-            {"tag": p.out("choose")["tag"], "matrix": P.tolist()})
+    cell = {"tag": p.out("choose")["tag"], "matrix": P.tolist()}
     nstruct = sum(len(es) for es in pool.values())
     table = format_table(
         ["id", "defect", "minimum", "dE/eV", "E (MACE)/eV", "structures", "from", "kept"], rows,
@@ -11637,14 +11538,13 @@ def step_distort(p):
         "and pooled by defect (MACE ignores the charge), the distinct minima lowest first (dE: "
         f"above the lowest; from: charge state and distortion); the lowest {p.s.distort_starts} "
         "go on to C5 in every charge state") if rows else None
-    return {"jobs": jobs, "oxidation_states": ox, "cell": cell, "electronic": el is not None,
+    return {"jobs": jobs, "oxidation_states": ox, "cell": cell, "electronic": False,
             "mace": bool(p.s.mace), "_table": table,
             "_note": (f"{nstruct} structures relaxed with MACE for {len(survivors)} survivors, "
                       f"{nmin} minima kept: " if p.s.mace else
                       f"{nstruct} distortions for {len(survivors)} survivors (no MACE): ")
                      + f"{len(jobs)} CASTEP relaxations for C5, in the "
-                     + (f"electronic cell ({el['tag']})" if el else
-                        f"screening cell ({cell['tag']})")
+                     + f"screening cell ({cell['tag']})"
                      + " (oxidation states "
                      + ", ".join(f"{k} {v:+g}" for k, v in ox.items()) + ")"}
 
@@ -11729,7 +11629,7 @@ def step_energies(text, which="auto"):
 # C5's ranking, for summary.txt, so that what C4's MACE minima (or, without MACE, its distortions)
 # found can be looked at before C6 shares them: every relaxation of each survivor's charge states,
 # lowest energy first, in the cell C4 worked in, against the start they had to beat (the screened
-# structure relaxed there, C4's undistorted job; with distort_cell : screening, C2's screened run).
+# structure, C2's screened run).
 # Runs that relaxed into the same structure (same_structures, tried only for energies within
 # RANK_E_TOL) share a letter, A the lowest. A charge state has a new minimum when its lowest
 # structure is not the start's and is lower by at least distortion_min_gain (C6's test). Runs
@@ -12097,13 +11997,14 @@ def distinct_states(p, survivors, results, cell):
 
 # C6: ranks the relaxed structures of each survivor and charge state in the cell C4 worked in
 # (distinct_states). A structure (from a MACE minimum, or without MACE a distortion) counts as found
-# when it beats the start by distortion_min_gain: the screened structure (C2's run; in the
-# electronic cell, its relaxation there, C4's undistorted job). A structure found in one charge
+# when it beats the start by distortion_min_gain: the screened structure (C2's run). A structure
+# found in one charge
 # state that no other charge state has is then relaxed in those charge states too, in the same cell
 # (a batch per round, C_screen/jobs/share_<n>, measured against C5's band edges), for up to
 # share_rounds rounds or until nothing new turns up. The lowest keep_structures distinct structures
-# of each charge state go on to C7, and then to phase D, with the run each came from, the electrons
-# or holes it left in the bands (C8 leaves out band states) and its cell ('matrix', 'cell').
+# of each charge state go on to C7 and C9, and then to phase D, with the run each came from, the
+# electrons
+# or holes it left in the bands (C10 leaves out band states) and its cell ('matrix', 'cell').
 #   Called by: main() (step C6)
 #   Calls:     distinct_states(), format_table(), load_cell(), qtag(), run_screen_jobs(),
 #              same_structures(), start_spin()
@@ -12188,23 +12089,23 @@ def step_rank(p):
 
 
 # --------------------------------------------------------------------------
-# C7: excited states
+# C9: excited states
 # --------------------------------------------------------------------------
 # Whether a candidate is a native defect: every element it adds or removes is one of the host's
-# (vacancies, antisites, self-interstitials and complexes of them). C7 always passes these on to
+# (vacancies, antisites, self-interstitials and complexes of them). C9 always passes these on to
 # D, because E's formation energies and Fermi level need them, bright or not.
 #   Called by: step_excite(), step_filter(), step_screen()
 def is_native(cand, host_elements):
     return all(el in host_elements for el in cand["delta"])
 
 
-# The defect levels of a ground state at one k-point (Gamma in C7): every band within reach (eV)
+# The defect levels of a ground state at one k-point (Gamma in C9): every band within reach (eV)
 # of the host's band edges (vbm, cbm: a pristine run at the same settings) whose participation
 # number (participation, P) is at most fraction x nat (the cell's atoms): localised on the defect,
 # whether inside the gap or inside a band (a resonance, where a semilocal gap can push a level).
 # Each: {spin, band (from 1, in its spin channel, as CASTEP counts), e (eV above the VBM),
 # occupied, P, where ('gap', 'valence band' or 'conduction band')}.
-#   Called by: step_excite(), step_zpl(), zpl_bands_ok()
+#   Called by: level_spread(), step_excite(), step_zpl(), zpl_bands_ok()
 #   Calls:     occupied_bands()
 def defect_levels(b, P, nat, vbm, cbm, reach, fraction, k=0):
     occ, out = occupied_bands(b), []
@@ -12220,7 +12121,7 @@ def defect_levels(b, P, nat, vbm, cbm, reach, fraction, k=0):
     return out
 
 
-# The excitations C7 and D2 try, from a ground state's defect levels (defect_levels): in each spin
+# The excitations C9 and D2 try, from a ground state's defect levels (defect_levels): in each spin
 # channel (spin-conserving, so a triplet stays a triplet), from its highest occupied defect level to
 # its lowest empty one at least KS_STEP_MIN higher (which skips a degenerate partner). The
 # Kohn-Sham step only picks the bands: what counts is the ΔSCF energy. Each: {spin, from_band,
@@ -12258,7 +12159,7 @@ def deltascf_block(ex, nspin):
             + "\n%endblock deltascf_constraints\n")
 
 
-# A C7 job for one structure in charge state q, starting with spin S: a screening job (screen_job:
+# A C9 job for one structure in charge state q, starting with spin S: a screening job (screen_job:
 # Gamma point, no symmetry, the screening keywords) with metals_method : dm (CASTEP's excitation
 # constraints need density mixing), %block excite_overrides, then extra. kind: 'sp' or 'geom'.
 #   Called by: step_excite()
@@ -12292,7 +12193,7 @@ def dscf_job(gs_job, gs, name, jobdir, ex, nspin, kind, param):
 
 
 # The settings every ΔSCF calculation of the production phases and its ground state share (D2,
-# F1), as C7's (excite_job): metals_method : dm (CASTEP's excitation constraints need density
+# F1), as C9's (excite_job): metals_method : dm (CASTEP's excitation constraints need density
 # mixing), then %block excite_overrides. Changes the job's overrides in place; returns the job.
 #   Called by: step_ccd(), step_zpl()
 def dscf_settings(p, job):
@@ -12393,10 +12294,220 @@ def dscf_result(p, r, calc, ex, e_gs, gs_atoms, nat, relaxed, structdir, emin, w
     return out
 
 
-# A C6 structure t as a structure of the electronic cell Pe (B4): as it is when it is already in
+# C7's measurement of one ground state's single point (its batch result r and Calc calc) in a cell
+# of nat atoms, against that cell's pristine band edges at Gamma (vbm, cbm): its defect levels at
+# the first k-point (defect_levels, as C9 finds them: localised on the defect, in the gap or up to
+# excite_reach inside a band), each followed across the k-points: whether it is localised at every
+# one (if not, it crosses a host band somewhere: not flat), its mean over the k-points (by their
+# weights; eV above the VBM) and its spread (its highest less its lowest). Returns {'flat': True,
+# False, or None when it couldn't be measured; 'levels'; 'spread' (the largest); 'why'}.
+#   Called by: step_spread()
+#   Calls:     defect_levels(), participation(), read_bands(), read_pdos_weights()
+def level_spread(p, r, calc, nat, vbm, cbm):
+    bands = calc.dir / f"{calc.seed}.bands"
+    if r["status"] != "done" or r["energy"] is None or not r["scf_converged"]:
+        return {"flat": None, "levels": [], "spread": None,
+                "why": ("not measured: " + (r["reason"] or "no converged energy")).splitlines()[0]}
+    pw = read_pdos_weights(calc.dir / f"{calc.seed}.pdos_weights")
+    if not bands.exists() or pw is None:
+        return {"flat": None, "levels": [], "spread": None,
+                "why": "not measured: no .bands or .pdos_weights file"}
+    b = read_bands(bands)
+    nk = len(b["kpts"])
+    if len(pw["weights"]) != nk:
+        return {"flat": None, "levels": [], "spread": None,
+                "why": "not measured: no band weights at every k-point"}
+    found = [defect_levels(b, participation(pw, k), nat, vbm, cbm, p.s.excite_reach,
+                           p.s.local_fraction, k) for k in range(nk)]
+    at = [{(lv["spin"], lv["band"]) for lv in f} for f in found]
+    w = np.asarray(b["weights"], float)
+    w = w / w.sum() if w.sum() > 0 else np.full(nk, 1.0 / nk)
+    levels, why = [], ""
+    for lv in found[0]:
+        e = b["eig"][lv["spin"], :, lv["band"] - 1]
+        spread = float(np.nanmax(e) - np.nanmin(e))
+        everywhere = all((lv["spin"], lv["band"]) in s for s in at)
+        levels.append({"spin": lv["spin"], "band": lv["band"], "occupied": lv["occupied"],
+                       "where": lv["where"], "mean": round(float(np.nansum(w * e) - vbm), 4),
+                       "spread": round(spread, 4), "localised": everywhere})
+        if not everywhere and not why:
+            why = (f"band {lv['band']} (spin {lv['spin'] + 1}) is on the defect at some k-points "
+                   "only: it crosses a host band")
+        elif spread > p.s.band_spread_tol and not why:
+            why = (f"band {lv['band']} (spin {lv['spin'] + 1}) spreads by {spread:.3f} eV "
+                   f"(band_spread_tol {p.s.band_spread_tol:g} eV)")
+    return {"flat": not why, "levels": levels,
+            "spread": round(max((x["spread"] for x in levels), default=0.0), 4),
+            "why": why or ("no defect level" if not levels else "")}
+
+
+# C7: how far the survivors' defect states overlap their periodic images, measured rather than
+# estimated. Where a defect's states reach its images, each of its levels spreads into a narrow
+# band, and a Gamma-point run sees one point of it (for an s-like level the deepest: it looks
+# deeper than it is); the screening (C2-C6) lives with that. Here the lowest structure C6 kept of
+# each survivor's charge states gets a single point at the screening settings with SPREAD_KGRID's
+# k-points (Gamma left out) and the bands' weights on the atoms (pdos_calculate_weights;
+# SCREEN_LEAN, as nothing carries on from it), against the band edges of the pristine cell at Gamma
+# in the same batch (every size here folds them onto Gamma): level_spread follows each defect
+# level across the
+# k-points, and a charge state is flat when every one stays on the defect and spreads by at most
+# band_spread_tol. That runs in the screening cell first (C_screen/jobs/spread/<size tag>); the
+# charge states that spread there run again in the next size of the ladder that folds every
+# band-edge k-point onto Gamma (their structures carried over, carry_over), and so on. The first
+# size in which none spreads is the electronic cell (C8); if some still spread in the largest size
+# of the ladder, that one (a warning: a longer scan_lengths gives bigger sizes to try). A run that
+# fails leaves its charge state unmeasured (a warning), and it doesn't make the cell bigger. With
+# electronic_cell given, nothing is measured. Returns {'cell': the tag C8 takes, 'why', 'sizes':
+# the tags measured, 'states': [{cand, q, 'sizes': {tag: level_spread}}]}; None while jobs run.
+#   Called by: main() (step C7)
+#   Calls:     Project.batch(), Project.host(), Project.production_param(), band_edges(),
+#              edge_folding(), format_table(), host_supercell(), into_cell(), lean(),
+#              level_spread(), qtag(), read_bands(), screen_job(), screen_overrides(), start_spin()
+def step_spread(p):
+    if p.s.electronic_cell:
+        return {"skipped": True, "cell": None, "why": None, "sizes": [], "states": [],
+                "_note": f"electronic_cell : {p.raw['electronic_cell']} gives the electronic "
+                         "cell, so nothing is measured"}
+    choose = p.out("choose")
+    ladder, idx, masses = choose["ladder"], choose["index"], choose["masses"]
+    cands, prim = p.out("generate")["candidates"], p.host()
+    todo = [t for t in p.out("rank")["structures"] if t["k"] == 0]
+    sizes = [ladder[idx]] + [c for c in ladder[idx + 1:]
+                             if all(n == m for n, m in edge_folding(masses, c["matrix"]).values())]
+    states = {(t["cand"], t["q"]): {"cand": t["cand"], "q": t["q"], "sizes": {}} for t in todo}
+    left, measured = list(todo), []
+    for c in sizes:
+        if not left:
+            break
+        P = np.array(c["matrix"])
+        host = host_supercell(prim, P)
+        nat = len(host)
+        jobs = [lean({"name": "host", "atoms": host, "kind": "sp", "kgrid": [1, 1, 1],
+                      "symmetry": True, "overrides": {k: v for k, v in screen_overrides(p).items()
+                                                      if k != "geom_max_iter"}})]
+        for t in left:
+            atoms, info = into_cell(p, t, prim, cands, P)
+            job = screen_job(p, f"{t['cand']}_{qtag(t['q'])}", atoms, info, t["q"],
+                             start_spin(atoms, t["q"], t["spin"]))
+            job.update(kind="sp", kgrid=list(SPREAD_KGRID),
+                       overrides=dict({k: v for k, v in job["overrides"].items()
+                                       if k != "geom_max_iter"}, pdos_calculate_weights="true"))
+            jobs.append(lean(job))
+        res = p.batch(f"{PHASE_DIRS['C']}/jobs/spread/{c['tag']}", jobs, "spread",
+                      p.production_param())
+        if not res["complete"]:
+            return None
+        measured.append(c["tag"])
+        hc = res["calcs"]["host"]
+        if res["jobs"]["host"]["status"] != "done" or not (hc.dir / f"{hc.seed}.bands").exists():
+            die(f"C7: the pristine {c['tag']} single point did not finish ({hc.dir}); the band "
+                "edges come from it")
+        vbm, cbm = band_edges(read_bands(hc.dir / f"{hc.seed}.bands"))
+        still = []
+        for t in left:
+            name = f"{t['cand']}_{qtag(t['q'])}"
+            m = level_spread(p, res["jobs"][name], res["calcs"][name], nat, vbm, cbm)
+            states[(t["cand"], t["q"])]["sizes"][c["tag"]] = m
+            if m["flat"] is None:
+                log(f"WARNING: C7: {t['cand']} {cands[t['cand']]['name']} q {t['q']:+d} in "
+                    f"{c['tag']}: {m['why']}; it doesn't size the electronic cell")
+            elif not m["flat"]:
+                still.append(t)
+        left = still
+    tol = f"band_spread_tol {p.s.band_spread_tol:g} eV"
+    cell = measured[-1] if measured else ladder[idx]["tag"]
+    if left:
+        why = (f"the largest size C7 could try, where {len(left)} charge state"
+               + (f"s still spread" if len(left) > 1 else " still spreads") + f" ({tol})")
+        log(f"WARNING: C7: {len(left)} charge state{'s' if len(left) > 1 else ''} still spread "
+            f"in {cell}, the largest size of the ladder that folds the band edges ("
+            + ", ".join(f"{t['cand']} q {t['q']:+d}" for t in left[:10])
+            + (" ..." if len(left) > 10 else "") + "): the electronic cell is "
+            f"{cell}; a longer scan_lengths gives bigger sizes to try")
+    elif len(measured) > 1:
+        why = f"the first size in which no survivor's defect levels spread ({tol})"
+    else:
+        why = f"no survivor's defect levels spread in the screening cell ({tol})"
+    rows = []
+    for (cid, q), s in sorted(states.items()):
+        row = [cid, cands[cid]["name"], f"{q:+d}"]
+        for tag in measured:
+            m = s["sizes"].get(tag)
+            row.append("" if m is None else "not measured" if m["flat"] is None else
+                       ("flat" if m["flat"] else "SPREADS") + f" {m['spread']:.3f}"
+                       if m["levels"] else "no level")
+        first = next(iter(s["sizes"].values()), None)
+        row.append(first["why"] if first and first["why"] and first["flat"] is not None else "")
+        rows.append(row)
+    table = format_table(["id", "defect", "q"] + [f"{tag} spread/eV" for tag in measured]
+                         + [f"first size: why"], rows,
+                         f"The survivors' defect levels across {'x'.join(map(str, SPREAD_KGRID))} "
+                         f"k-points (Gamma left out), from the screening cell up: each charge "
+                         f"state's largest spread of a level that stays on the defect ({tol}; "
+                         "SPREADS: more, or a level that crosses a host band), measured again in "
+                         "the next folding size until none spreads") if rows else None
+    return {"cell": cell, "why": why, "sizes": measured,
+            "states": [states[k] for k in sorted(states)], "_table": table,
+            "_note": f"electronic cell {cell}: {why}; {len(todo)} charge states measured in "
+                     f"{', '.join(measured) or 'no cell'}"}
+
+
+# C8: the electronic cell, which every judgement of a survivor's electronic structure is made in
+# from here on: C9's excited states, D's production runs, and so E and F (C1-C6, the screen and the
+# search for the ground states, stay in the screening cell, where they cost least). It is the size
+# C7 found: the smallest, from the screening cell up and folding every band-edge k-point onto
+# Gamma, in which no survivor's defect levels spread across the k-points by more than
+# band_spread_tol (or the largest it tried). electronic_cell : screening uses the screening cell,
+# and electronic_cell : n or a length (e.g. 20 ang) gives the cell (with a warning if it doesn't
+# fold every band-edge k-point); C7 then measures nothing. The table gives the screening and
+# electronic cells, and how many of each band edge's symmetry-equivalent k-points fold onto Gamma
+# in each ("1 of 3": one valley of that edge is seen at Gamma).
+#   Called by: main() (step C8)
+#   Calls:     Project.host(), add_cell(), cell_record(), edge_folding(), format_table(),
+#              size_matrix()
+def step_electronic(p):
+    prim, choose, spread = p.host(), p.out("choose"), p.out("spread")
+    ladder, idx, masses = [dict(c) for c in choose["ladder"]], choose["index"], choose["masses"]
+
+    # Whether a supercell folds every k-point of both band edges onto Gamma.
+    def folds_all(P):
+        return all(n == m for n, m in edge_folding(masses, P).values())
+
+    setting = p.s.electronic_cell
+    if setting and setting[0] == "screening":
+        cell, why = ladder[idx], "electronic_cell : screening"
+    elif setting:
+        cell = add_cell(ladder, cell_record(prim, size_matrix(p, prim, setting),
+                                            setting[1] if setting[0] == "length" else None))
+        why = f"electronic_cell : {p.raw['electronic_cell']}"
+    else:
+        cell = next(c for c in ladder if c["tag"] == spread["cell"])
+        why = f"C7: {spread['why']}"
+    fold = edge_folding(masses, cell["matrix"])
+    fold_s = edge_folding(masses, ladder[idx]["matrix"])
+    if not folds_all(cell["matrix"]):
+        log("WARNING: C8: the electronic cell doesn't fold every band-edge k-point onto Gamma ("
+            + ", ".join(f"{e.upper()} {n} of {m}" for e, (n, m) in fold.items()) + "), so "
+            "Gamma-point runs miss some valleys of the band edges")
+    rows = [[name, c["tag"], c["natoms"], c["L"]]
+            + [f"{n} of {m}" for n, m in edge_folding(masses, c["matrix"]).values()]
+            for name, c in (("screening (B3)", ladder[idx]), ("electronic (C8)", cell))]
+    table = format_table(["cell", "size", "atoms", "L/A", "VBM points at Gamma",
+                          "CBM points at Gamma"], rows,
+                         f"The electronic cell: {cell['tag']} ({why}); each band edge's "
+                         "symmetry-equivalent k-points that fold onto Gamma")
+    return {"matrix": cell["matrix"], "natoms": cell["natoms"], "L": cell["L"],
+            "tag": cell["tag"], "fold": fold, "fold_screening": fold_s, "why": why,
+            "same": cell["matrix"] == ladder[idx]["matrix"], "_table": table,
+            "_note": f"{cell['tag']}: {cell['natoms']} atoms, images {cell['L']:.2f} A apart "
+                     f"({why})"}
+
+
+# A C6 structure t as a structure of a cell Pe (C7's sizes, C8's electronic cell): as it is
+# when it is already in
 # that cell (its 'matrix'; without one, the screening cell's), else carried over (carry_over).
 # Returns (Atoms, info: where its defect is, build_defect's).
-#   Called by: step_excite(), step_relaxations()
+#   Called by: step_excite(), step_relaxations(), step_spread()
 #   Calls:     build_defect(), carry_over(), load_cell()
 def into_cell(p, t, prim, cands, Pe):
     comps, label = cands[t["cand"]]["comps"], f"{t['cand']} ({cands[t['cand']]['name']})"
@@ -12407,7 +12518,7 @@ def into_cell(p, t, prim, cands, Pe):
     return carry_over(prim, comps, src, atoms, Pe, label=label)
 
 
-# C7: the screen of the excited states, in the electronic cell (B4) at the screening settings
+# C9: the screen of the excited states, in the electronic cell (C8) at the screening settings
 # (Gamma, screen_cutoff), in three batches (C_screen/jobs/excite_relax, excite_gs, excite):
 #  1. the pristine cell (its band edges), and every structure C6 kept, relaxed: the lowest that
 #     relaxes is the ground state (C6's order may change); it is flagged if it slid more than
@@ -12428,7 +12539,7 @@ def into_cell(p, t, prim, cands, Pe):
 # states (their relaxed ground states here) if one passes, and every native defect (is_native)
 # goes on anyway (its ground states, for E). With excite : false, every structure C6 kept as its
 # lowest goes on to D as it is.
-#   Called by: main() (step C7)
+#   Called by: main() (step C9)
 #   Calls:     Project.batch(), Project.host(), Project.production_param(), band_edges(),
 #              carriers_text(), defect_levels(), dscf_job(), dscf_result(), excite_job(),
 #              format_table(), host_supercell(), in_band(), into_cell(), is_native(), job_summary(),
@@ -12461,7 +12572,7 @@ def step_excite(p):
         return None
     hc = res["calcs"]["host"]
     if res["jobs"]["host"]["status"] != "done" or not (hc.dir / f"{hc.seed}.bands").exists():
-        die(f"C7: the pristine electronic cell did not finish ({hc.dir}); the band edges come "
+        die(f"C9: the pristine electronic cell did not finish ({hc.dir}); the band edges come "
             "from it")
     vbm, cbm = band_edges(read_bands(hc.dir / f"{hc.seed}.bands"))
     states, infos = {}, {}
@@ -12556,7 +12667,7 @@ def step_excite(p):
     for (cid, q), e in sorted(states.items()):
         goes = ("yes (native)" if cid in native else "yes") if cid in keep else "no"
         if e["verdict"] == "unknown":
-            log(f"WARNING: C7: {cid} {cands[cid]['name']} q {q:+d}: {e['why']} - kept")
+            log(f"WARNING: C9: {cid} {cands[cid]['name']} q {q:+d}: {e['why']} - kept")
         flags = ", ".join(x for x in (
             f"slid {e['moved']:.2f} A" if e.get("moved") and e["moved"] > BASIN_TOL else "",
             "reordered" if e.get("reordered") else "") if x)
@@ -12578,7 +12689,7 @@ def step_excite(p):
                          goes if i == 0 else ""])
         if cid in keep and e.get("structure"):
             out.append({"cand": cid, "q": q, "k": 0, "structure": e["structure"],
-                        "matrix": Pe.tolist(), "spin": e["spin"], "source": "C7",
+                        "matrix": Pe.tolist(), "spin": e["spin"], "source": "C9",
                         "excite": [{k: ex[k] for k in ("spin", "from_band", "to_band")}
                                    for ex in e["transitions"] if ex.get("verdict") == "pass"]})
         elif cid in keep:                         # its relaxation failed: C6's structure
@@ -12609,7 +12720,7 @@ def step_excite(p):
 
 
 # --------------------------------------------------------------------------
-# C8: the finite-size check (optional)
+# C10: the finite-size check (optional)
 # --------------------------------------------------------------------------
 # The line E = E_inf + b/N (least squares) through some sizes' E (dicts with N and E). Returns
 # (E_inf, b, the largest distance of a point from the line), or for one size (its E, None, 0).
@@ -12624,7 +12735,7 @@ def tail_fit(points):
     return float(e_inf), float(b), float(np.abs(A @ [e_inf, b] - y).max())
 
 
-# C8 (optional, validate : true): whether the screening cell, with its corrections, gives the
+# C10 (optional, validate : true): whether the screening cell, with its corrections, gives the
 # formation energies and transition levels of much bigger cells, so that a size series can be
 # left out in later projects. For the lowest structure C6 kept of each defect (those in
 # validate_defects, or every one C6 kept) in each charge state that isn't a band state: a
@@ -12642,11 +12753,11 @@ def tail_fit(points):
 # charge states checked are compared the same way. A defect passes with an estimate when every
 # error is within validate_tol. The jobs run in C_screen/jobs/validate with the runner settings of
 # runner_production (or runner_validate); the relaxed structures go to C_screen/structures/validate.
-# C6's structure is carried from the cell it is in (its 'matrix': the screening cell, or the
-# electronic cell, distort_cell's). With validate_gamma (true), the same relaxed
+# C6's structure is carried from the cell it is in (its 'matrix': the screening cell). With
+# validate_gamma (true), the same relaxed
 # structures also get Gamma-only single points (validate_gamma), to show what Gamma-only sampling
 # would change in each size. Nothing later uses the results: they are a test of the method.
-#   Called by: main() (step C8)
+#   Called by: main() (step C10)
 #   Calls:     Project.batch(), Project.host(), Project.kspacing(), Project.production_param(),
 #              build_defect(), carry_over(), compliance(), correction(), elastic_energy(), fits(),
 #              format_table(), host_supercell(), in_band(), load_cell(), production_job(),
@@ -12661,7 +12772,7 @@ def step_validate(p):
     eps = p.out("dielectric").get("eps0")
     S = compliance(p.s.elastic_constants)
     if S is None:
-        log("C8: no %block elastic_constants, so the stress estimate is left out")
+        log("C10: no %block elastic_constants, so the stress estimate is left out")
     mace_c = {cid: (x.get("fit") or {}).get("c")
               for cid, x in p.out("scan").get("candidates", {}).items()}
     ground, skipped, sizes = {}, [], {}
@@ -12674,20 +12785,20 @@ def step_validate(p):
             ground.setdefault(t["cand"], {})[t["q"]] = t
     for x in p.s.validate_defects:
         if x not in ground:
-            log(f"WARNING: C8: {x} is in validate_defects but C6 kept no bound structure of it")
+            log(f"WARNING: C10: {x} is in validate_defects but C6 kept no bound structure of it")
     if skipped:
-        log("C8: left out (a band state, so there is no defect level to check): "
+        log("C10: left out (a band state, so there is no defect level to check): "
             + ", ".join(skipped))
     for cid in sorted(ground):
         up = [i for i in range(idx + 1, len(ladder)) if fits(cands[cid], ladder[i]["L"])]
         if not up:
-            log(f"WARNING: C8: {cid} not checked: no size of the ladder above the screening cell "
+            log(f"WARNING: C10: {cid} not checked: no size of the ladder above the screening cell "
                 "fits it (longer scan_lengths add sizes)")
             del ground[cid]
         else:
             sizes[cid] = [idx] + up[:p.s.validate_sizes]
     if not ground:
-        log("WARNING: C8: nothing to check (see above)")
+        log("WARNING: C10: nothing to check (see above)")
         return {"defects": {}, "runs": {}, "hosts": {}, "skipped": skipped,
                 "tol": p.s.validate_tol, "_note": "nothing to check"}
     extra = {"calculate_stress": "true"}
@@ -12723,7 +12834,7 @@ def step_validate(p):
         name = f"host_{ladder[i]['tag']}"
         r = res["jobs"][name]
         if r["status"] != "done" or r["energy"] is None:
-            die(f"C8: the pristine {ladder[i]['tag']} single point did not finish ({r['dir']})")
+            die(f"C10: the pristine {ladder[i]['tag']} single point did not finish ({r['dir']})")
         s, pr = read_stress(res["calcs"][name].output())
         hosts[i] = {"energy": r["energy"], "stress": None if s is None else s.tolist(),
                     "pressure": pr}
@@ -12737,7 +12848,7 @@ def step_validate(p):
         runs[name] = dict(r, cand=cid, q=q, cell=ladder[i]["tag"],
                           stress=None if s is None else s.tolist(), pressure=pr)
     if nostress:
-        log(f"WARNING: C8: no stress tensor in {len(nostress)} runs (e.g. {nostress[0]}): does "
+        log(f"WARNING: C10: no stress tensor in {len(nostress)} runs (e.g. {nostress[0]}): does "
             "this CASTEP honour calculate_stress, or print it in a unit other than GPa, MPa, Pa, "
             "bar or atm (pressure_unit)? The stress estimate is left out there")
     gamma = validate_gamma(p, prim, ladder, used, meta, infos, runs, hosts) \
@@ -12772,7 +12883,7 @@ def step_validate(p):
             if here is None or not above:
                 why = ("its screening-cell run failed" if here is None else
                        "no bigger size to compare with (the runs failed, or none fits)")
-                log(f"WARNING: C8: {cid} q {q:+d} not checked: {why}")
+                log(f"WARNING: C10: {cid} q {q:+d} not checked: {why}")
                 per_q[q] = {"checked": False, "why": why}
                 continue
             e_inf, b, worst = tail_fit(above)
@@ -12852,8 +12963,8 @@ def step_validate(p):
                         if gamma["worst"] else "")}
 
 
-# C8's check of Gamma-only sampling (validate_gamma : true): a single point at the production
-# cut-off with only the Gamma point, of every structure C8 relaxed at the production k-points and
+# C10's check of Gamma-only sampling (validate_gamma : true): a single point at the production
+# cut-off with only the Gamma point, of every structure C10 relaxed at the production k-points and
 # of the pristine cell in each size used (C_screen/jobs/validate_gamma). E = E_D - E_host with
 # each, and the difference: how far Gamma-only would move a formation energy (the charge correction
 # is the same in both, and cancels). Returns {'rows' (for the table), 'worst': {size tag: largest
@@ -12983,8 +13094,8 @@ def production_summary(p, res, name, structdir, frozen=0):
             "final": path, "frozen": frozen}, atoms
 
 
-# D1: the production relaxations, in the electronic cell (B4): every charge state of each defect
-# phase C passes on (C7's relaxed ground states there; with excite : false, the lowest structure C6
+# D1: the production relaxations, in the electronic cell (C8): every charge state of each defect
+# phase C passes on (C9's relaxed ground states there; with excite : false, the lowest structure C6
 # kept of each charge state, carried in: into_cell), relaxed at the production settings
 # (production_job: A1's cut-off and k-point spacing, %block production_overrides, freeze_radius),
 # with the pristine electronic cell's single point, whose band edges D2 measures levels against
@@ -13071,7 +13182,7 @@ def zpl_bands_ok(p, b, pw, nat, vbm, cbm, ex):
     return True, ""
 
 
-# D2: the production ΔSCF of every excitation C7 passed, in D1's relaxed ground state:
+# D2: the production ΔSCF of every excitation C9 passed, in D1's relaxed ground state:
 #  1. a single point at the production settings with the bands' weights (pdos_calculate_weights;
 #     its .check kept; metals_method : dm and %block excite_overrides, dscf_settings), against
 #     D1's pristine band edges: the excitation is found again in the same spin channel
@@ -13080,7 +13191,7 @@ def zpl_bands_ok(p, b, pw, nat, vbm, cbm, ex):
 #     excitation found again there);
 #  3. the ΔSCF (dscf_job) from whichever single point, relaxed with excite_relax : true: ZPL, the
 #     vertical absorption, dQ, the 1D Huang-Rhys and Debye-Waller estimates and whether the
-#     promoted electron stayed on the defect (dscf_result; its verdict uses C7's thresholds).
+#     promoted electron stayed on the defect (dscf_result; its verdict uses C9's thresholds).
 # The relaxed excited structures go to D_production/structures/zpl, for F.
 #   Called by: main() (step D2)
 #   Calls:     Project.batch(), Project.host(), Project.kspacing(), Project.production_param(),
@@ -13094,7 +13205,7 @@ def step_zpl(p):
     todo = [r for r in e1["runs"].values() if r["excite"] and r["energy"] is not None
             and r["final"]]
     if not todo:
-        return {"states": {}, "_note": "no excitation passed C7, so there is no ΔSCF to run"}
+        return {"states": {}, "_note": "no excitation passed C9, so there is no ΔSCF to run"}
     if not e1["edges"]:
         die("D2: D1's pristine single point wrote no .bands, so the defect levels can't be found")
     cands, prim = p.out("generate")["candidates"], p.host()
@@ -13119,7 +13230,7 @@ def step_zpl(p):
         infos[name] = r
         return job
 
-    # The excitations of a ground-state single point in the spin channels C7 passed, at its first
+    # The excitations of a ground-state single point in the spin channels C9 passed, at its first
     # k-point: [(ex, nspin)], with the .bands and .pdos_weights read (b, pw), or why there are none.
     def found(r, calc):
         bands = calc.dir / f"{calc.seed}.bands"
@@ -13618,7 +13729,7 @@ def stable_windows(ef0, gap):
 # level inside the gap (stable_windows, from E3): an excitation of a charge state that never
 # forms can't be seen. The table also gives, for each set of dopants E3 found a Fermi level for
 # (dopant_sets: the defect's own), whether that Fermi level falls in the range at each limit, the
-# deep levels (more than deep_level_margin from both band edges), and the band states C7 left
+# deep levels (more than deep_level_margin from both band edges), and the band states C9 left
 # pending (to characterise with a hybrid later).
 #   Called by: main() (step E4)
 #   Calls:     Project.host(), format_table(), stable_windows()
@@ -13664,7 +13775,7 @@ def step_interest(p):
                          "the limits whose self-consistent Fermi level (E3, the defect's own "
                          "dopants) falls in that range")
     if pending:
-        table += ("\nBand states C7 left pending (to characterise with a hybrid): "
+        table += ("\nBand states C9 left pending (to characterise with a hybrid): "
                   + ", ".join(pending) + "\n")
     return {"for_F": picks, "pending": pending, "_table": table,
             "_note": f"{len(picks)} excitation(s) for the lineshape phase (F)"}
@@ -14406,18 +14517,16 @@ STEPS = [
                                              # 2: the unconverged re-seeded from their deepest
                                              # minimum, and too few sizes told apart; 3: a line
                                              # along which R falls with size doesn't count
-    Step("choose", "B3", "the screening cell", step_choose,
-         keys=("supercell", "transform", "screen_min_image", "deep_level_margin", "scan_lengths",
-               "decay_length_multiple", "configuration_margin", "mace", "scan_unconverged",
+    Step("choose", "B3", "the screening cell (every band-edge valley at Gamma)", step_choose,
+         keys=("supercell", "transform", "screen_min_image", "scan_lengths",
+               "configuration_margin", "mace", "scan_unconverged",
                "screen_coverage", "hull_margin"),          # (hull_margin: only in the table)
          needs=("scan", "relax", "bands", "generate"),
-         version=3),                         # 1: configuration_margin's cut first;
+         version=4),                         # 1: configuration_margin's cut first;
                                              # 2: the unconverged dropped (scan_unconverged);
-                                             # 3: the cell by screen_coverage, and its table
-    Step("electronic", "B4", "the electronic cell (every band-edge valley at Gamma)",
-         step_electronic, keys=("electronic_cell", "electronic_depth", "transform",
-                                "decay_length_multiple"),
-         needs=("choose", "bands", "relax")),
+                                             # 3: the cell by screen_coverage, and its table;
+                                             # 4: every band-edge k-point folded onto Gamma, and
+                                             # no floor from the band masses
     # C: screening, ground and excited states
     Step("prerelax", "C1", "build the candidates and pre-relax them with MACE", step_prerelax,
          keys=("mace", "mace_model", "mace_fmax", "mace_steps", "mace_rattle",
@@ -14445,11 +14554,12 @@ STEPS = [
     Step("distort", "C4", "ShakeNBreak's distortions of every charge state, relaxed with MACE "
          "and pooled; the lowest distinct minima kept", step_distort,
          keys=("distortions", "distort_around", "rattle_stdev", "rattle_dmin",
-               "oxidation_states", "distort_cell", "distort_starts", "mace", "mace_model",
+               "oxidation_states", "distort_starts", "mace", "mace_model",
                "mace_fmax", "mace_steps"),
-         needs=("filter", "prerelax", "electronic"),
+         needs=("filter", "prerelax"),
          owns=("C_screen/structures/distortions", "C_screen/mace", "C_screen/jobs/mace_distort"),
-         version=3),                         # 2: in the electronic cell (distort_cell); 3: MACE
+         version=4),                         # 2: in the electronic cell (distort_cell); 3: MACE;
+                                             # 4: always in the screening cell
     Step("drelax", "C5", "Gamma-point CASTEP relaxations of each charge state from its screened "
          "structure and C4's MACE minima", step_drelax,
          keys=SCREEN_KEYS + ("distortion_min_gain",),
@@ -14463,7 +14573,16 @@ STEPS = [
          owns=("C_screen/jobs/share_*", "C_screen/structures/share"),
          version=4),        # 1: each kept structure's run and band carriers; 2: its cell's
                             # matrix; 3: its cell's tag; 4: in C4's cell (distort_cell)
-    Step("excite", "C7", "triplet ground states and their excitations (ΔSCF) in the electronic "
+    Step("spread", "C7", "how far the survivors' defect levels spread across k-points, from the "
+         "screening cell up (sizes the electronic cell)", step_spread,
+         keys=SCREEN_KEYS + ("band_spread_tol", "local_fraction", "excite_reach",
+                             "electronic_cell"),
+         needs=("rank", "choose", "generate", "relax", "converge"),
+         owns=("C_screen/jobs/spread",), version=1),
+    Step("electronic", "C8", "the electronic cell (the first size where no survivor's defect "
+         "levels spread)", step_electronic, keys=("electronic_cell", "transform"),
+         needs=("spread", "choose", "relax")),
+    Step("excite", "C9", "triplet ground states and their excitations (ΔSCF) in the electronic "
          "cell", step_excite,
          keys=SCREEN_KEYS + ("excite", "excite_window", "excite_min", "excite_relax",
                              "excite_overrides", "excite_spin", "spin_tol", "local_fraction",
@@ -14472,7 +14591,7 @@ STEPS = [
          owns=("C_screen/jobs/excite_relax", "C_screen/jobs/excite_gs", "C_screen/jobs/excite",
                "C_screen/structures/excite_relax", "C_screen/structures/excite"),
          version=1),                         # 1: the electronic cell, localised levels, triplets
-    Step("validate", "C8", "finite-size check of the screening cell's corrections (optional)",
+    Step("validate", "C10", "finite-size check of the screening cell's corrections (optional)",
          step_validate, keys=("validate", "validate_tol", "validate_defects", "validate_sizes",
                               "validate_gamma", "elastic_constants", "production_overrides",
                               "charge_correction", "energy"),
@@ -14484,7 +14603,7 @@ STEPS = [
          step_relaxations, keys=("production_overrides", "freeze_radius", "energy"),
          needs=("excite", "electronic", "choose", "converge", "relax", "generate"),
          owns=("D_production/jobs/relaxations", "D_production/structures/relaxations")),
-    Step("zpl", "D2", "production ΔSCF of the excitations C7 passed (ZPL, dQ)", step_zpl,
+    Step("zpl", "D2", "production ΔSCF of the excitations C9 passed (ZPL, dQ)", step_zpl,
          keys=("production_overrides", "excite_overrides", "excite_relax", "excite_min",
                "excite_window", "excite_min_dw", "excite_reach", "local_fraction",
                "band_spread_tol", "energy"),
@@ -14620,31 +14739,21 @@ dopant_pairs  : false          # true: any two dopant defects | same: two of the
 # and at least 3 bigger ones within scan_tol of it, R not falling along it by more than scan_tol
 # (a fixed cell only holds a relaxation back). c/N is the energy of the stress the fixed cell
 # holds. B3 uses at most the fourth-largest (the line test needs 3 sizes above the one it
-# picks), and drops a candidate that doesn't converge; B4 goes beyond the largest if it must.
+# picks), and drops a candidate that doesn't converge; B3 goes beyond the largest if no size
+# of the ladder folds the band edges onto Gamma.
 scan          : true
 scan_lengths  : 8 10 12 14 16 18 20 ang
 scan_tol      : 0.02 eV
 scan_test     : line           # line | flat: R within scan_tol of every bigger size's, and the
 scan_edge_tol : 0.05 ang       #   atoms at the cell's edge moved less than this (flat only)
 !scan_unconverged : drop       # drop | largest: what B3 does with a candidate B2 didn't converge
-# B3: the screening cell is the smallest size by which screen_coverage of the candidates have
-# converged (B2; the rest are screened in it too, and summary.txt says what they miss), at least
-# the Gamma-only floor: decay_length_multiple (below) times the decay length of the shallowest
-# deep level (deep_level_margin, below), from the band edges' effective masses (A2.2).
+# B3: the screening cell, where C1-C6 run, is the smallest size by which screen_coverage of the
+# candidates have converged (B2; the rest are screened in it too, and summary.txt says what they
+# miss) that folds every band-edge k-point (each valley's symmetry-equivalent copies too) onto
+# Gamma, so its Gamma-point runs see the semilocal gap.
 !screen_coverage : 0.95        # the share of the candidates the cell must take (1: every one)
-!screen_min_image : 12 ang     # the floor yourself (0: none), instead of the estimate
+!screen_min_image : 12 ang     # a floor for its image distance yourself (0: none)
 !supercell : 14 ang            # fix the screening cell (a length, or n: n x transform)
-# B4: the electronic cell, where everything from C4 on runs (but C8's test of the screening cell):
-# the smallest size at least as big as the screening cell that folds every band-edge k-point
-# (each valley's symmetry-equivalent copies too) onto Gamma, so a Gamma-point run sees the real
-# gap, and is above the Gamma-only floor for a level electronic_depth from a band edge.
-electronic_depth : 0.25 eV
-!electronic_cell : 20 ang      # fix it: a length, n (n x transform) or screening
-# B3, B4: the Gamma-only floor is this many decay lengths of the level it is for. At Gamma the
-# images make a level that deep look deeper than it is: by about 10% at 4, 19% at 3.5 and 33%
-# at 3 (more if the level's core is broad, less if it is compact), and deeper levels by much
-# less. The cells' atoms go as its cube: 3 needs under half those of 4 (CaO's B4: n320, not n728).
-decay_length_multiple : 4
 
 # =============================================== C: screening, ground and excited states
 screen_charges   : -1 0 1
@@ -14694,9 +14803,6 @@ distort_starts  : 2            # C5: the lowest distinct MACE minima each charge
 distort_around  : auto         # auto: a single defect's site, a nearest-neighbour complex's
                                #   centre, else each component in turn | centre | each |
                                #   anchor (the first component, e.g. the dopant) | vacancy
-distort_cell    : electronic   # where everything after C3 works: electronic (B4's cell;
-                               #   C1-C3 screen every candidate in the smaller screening
-                               #   cell) | screening (C4-C6 stay there)
 !%block oxidation_states       # for the number of neighbours to distort
 !Ca +2
 !O  -2
@@ -14706,8 +14812,16 @@ distort_cell    : electronic   # where everything after C3 works: electronic (B4
 # states.
 distortion_min_gain : 0.05 eV  # a structure counts if it beats the screened one by this
 share_rounds    : 2            # rounds of sharing winning structures between charge states
-keep_structures : 1            # per charge state, on to C7
-# C7: in the electronic cell, at the screening settings. Each charge state's ground state is
+keep_structures : 1            # per charge state, on to C7 and C9
+# C7: the lowest structure C6 kept of each charge state gets a single point with 2x2x2 k-points
+# (Gamma left out) in the screening cell. Its defect levels (the bands on the defect, as C9 finds
+# them below) must each stay on the defect and spread by at most band_spread_tol across the
+# k-points; a charge state whose levels spread runs again in the next size up that folds every
+# band-edge k-point onto Gamma, and so on. C8: the electronic cell, where C9 and phase D run, is
+# the first size in which none spreads (the largest size of the ladder if some still do).
+!band_spread_tol : 0.05 eV     # (D2's band-number check uses it too)
+!electronic_cell : 20 ang      # fix it instead: a length, n (n x transform) or screening
+# C9: in the electronic cell, at the screening settings. Each charge state's ground state is
 # relaxed: a triplet (spin within spin_tol of excite_spin) goes on, a band state is left
 # 'pending' (PBE can't place it), any other only to E. Its defect levels are the bands localised
 # on the defect (participation number at most local_fraction of the atoms), in the gap or up to
@@ -14725,10 +14839,10 @@ excite_min     : 0.4 eV
 !excite_window : 0.3 3.5 eV    # pass only if the ZPL is in this window
 !excite_min_dw : 0.05          # pass only if the 1D Debye-Waller estimate is at least this
 excite_relax   : true          # relax the excited state (the ZPL); false: vertical energy
-!%block excite_overrides       # any other .param keywords for C7's runs
+!%block excite_overrides       # any other .param keywords for C9's runs
 !deltascf_smearing : 0.01
 !%endblock excite_overrides
-# C8 (optional): a test of the screening cell's finite-size error, which C3's hull rests on.
+# C10 (optional): a test of the screening cell's finite-size error, which C3's hull rests on.
 # Each defect named here is relaxed in each charge state C6 kept (its lowest structure; band
 # states left out) at the production settings (production_overrides, with the stress on) in the
 # screening cell and in the next validate_sizes sizes up. The line E_inf + b/N through the bigger
@@ -14746,17 +14860,17 @@ excite_relax   : true          # relax the excited state (the ZPL); false: verti
 !%endblock elastic_constants   #   (e.g. PBE's) are better, as the stress comes from it
 
 # ======================================================================= D: production
-# D1: every charge state of each defect C7 passes (and of every native defect) relaxed at the
+# D1: every charge state of each defect C9 passes (and of every native defect) relaxed at the
 # production settings (A1's cut-off and k-points), in the electronic cell, with the pristine
-# cell's single point. D2: the production ΔSCF of C7's excitations. A single point with the
+# cell's single point. D2: the production ΔSCF of C9's excitations. A single point with the
 # bands' weights first checks that each constrained band keeps its number at every k-point
-# (inside the gap, spread less than band_spread_tol); where it doesn't, the ΔSCF runs at Gamma.
+# (inside the gap, spread less than band_spread_tol, C7's); where it doesn't, the ΔSCF runs at
+# Gamma.
 %block production_overrides
 geom_energy_tol : 5e-6
 elec_energy_tol : 5e-7
 geom_max_iter   : 100
 %endblock production_overrides
-!band_spread_tol : 0.05 eV
 freeze_radius : 0              # (untested idea) fix the atoms further than this (Ang) from
                                #   every component of the defect, in D1
 
@@ -14766,8 +14880,7 @@ gap : 7.09 eV                  # band gap for the Fermi-level range of C3, E3 an
                                #   the screening cell's in C3, A2.2's in E): CaO's measured one
 !fermi_temperature  : 1000 K   # self-consistent Fermi level at this temperature
 !quench_temperature : 300 K    # ... with the defects frozen in, then at this one
-deep_level_margin : 0.5 eV     # E4: a level this far from both band edges is "deep" (B3's
-                               #   Gamma-only floor is for a level this deep)
+deep_level_margin : 0.5 eV     # E4: a level this far from both band edges is "deep"
 # E3 finds the Fermi level of each set of dopants on its own (the native defects alone, with
 # each dopant, and with each mix that one defect brings), and E4 sends on to F each excitation
 # that passed D2 whose charge state is the lowest for some Fermi level in the gap.
@@ -14832,12 +14945,13 @@ poll      : 300
 delete_check : true            # delete each .check once its calculation has finished
 # ... and for some steps only, in a runner block: runner_host for all of phase A's CASTEP
 # steps (A1 to A3.1) and the competing phases (E1.1), runner_screen for the defects at the
-# screening settings (C2, C3's single points, C5, C6, C7) and runner_production for those at
-# the production settings (C8, D1, D2, F1, F2's single points); for one step: runner_converge
-# (A1), runner_relax (A2.1), runner_bands (A2.2), runner_dielectric (A2.3), runner_ref_phases
-# (A3.1), runner_filter (C3), runner_drelax (C5), runner_rank (C6), runner_excite (C7),
-# runner_validate (C8), runner_relaxations (D1), runner_zpl (D2), runner_phases (E1.1),
-# runner_ccd (F1), runner_lineshape (F2); the MACE jobs have blocks of their own (below). A
+# screening settings (C2, C3's single points, C5, C6, C7, C9) and runner_production for those
+# at the production settings (C10, D1, D2, F1, F2's single points); for one step:
+# runner_converge (A1), runner_relax (A2.1), runner_bands (A2.2), runner_dielectric (A2.3),
+# runner_ref_phases (A3.1), runner_filter (C3), runner_drelax (C5), runner_rank (C6),
+# runner_spread (C7), runner_excite (C9), runner_validate (C10), runner_relaxations (D1),
+# runner_zpl (D2), runner_phases (E1.1), runner_ccd (F1), runner_lineshape (F2); the MACE jobs
+# have blocks of their own (below). A
 # step's own block wins over its group's, and that wins over the settings above, for the
 # keywords they give (a %block partitions in one replaces the whole list).
 # Starting points for CaO:Sb on Cirrus - set your own:
@@ -14850,14 +14964,17 @@ max_walltime : 4:00:00
 max_cores    : 16
 max_walltime : 0:20:00
 %endblock runner_converge
-%block runner_screen           # C2, C3, C5, C6, C7: Gamma-only screening jobs
+%block runner_screen           # C2, C3, C5, C6, C7, C9: the screening settings
 max_restarts : 0               # (the default for screening: a job that fails is flagged)
 %endblock runner_screen
-%block runner_drelax           # C5: relaxations in the electronic cell, phase C's biggest
+%block runner_drelax           # C5: relaxations from C4's distortions, in the screening cell
 max_cores    : 288
 max_walltime : 24:00:00
 %endblock runner_drelax
-%block runner_production       # C8, D1, D2, F1, F2: the production settings, electronic cell
+!%block runner_spread          # C7: single points with k-points, which need more memory than
+!max_cores    : 288            #   C2's Gamma-only ones
+!%endblock runner_spread
+%block runner_production       # C10, D1, D2, F1, F2: the production settings, electronic cell
 max_cores    : 288             # up to a node (more: whole nodes, e.g. 576 for two)
 %endblock runner_production
 # On a machine that charges whole nodes, such as ARCHER2: jobscript : archer2.sh,

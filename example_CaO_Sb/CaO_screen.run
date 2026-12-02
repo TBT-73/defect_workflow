@@ -31,12 +31,13 @@ poll      : 30
 delete_check : true            # delete each .check once its calculation has finished
 # ... and for some steps only, in a runner block: runner_host for all of phase A's CASTEP
 # steps (A1 to A3.1) and the competing phases (E1.1), runner_screen for the defects at the
-# screening settings (C2, C3's single points, C5, C6, C7) and runner_production for those at
-# the production settings (C8, D1, D2, F1, F2's single points); for one step: runner_converge
-# (A1), runner_relax (A2.1), runner_bands (A2.2), runner_dielectric (A2.3), runner_ref_phases
-# (A3.1), runner_filter (C3), runner_drelax (C5), runner_rank (C6), runner_excite (C7),
-# runner_validate (C8), runner_relaxations (D1), runner_zpl (D2), runner_phases (E1.1),
-# runner_ccd (F1), runner_lineshape (F2); the MACE jobs have blocks of their own (below). A
+# screening settings (C2, C3's single points, C5, C6, C7, C9) and runner_production for those
+# at the production settings (C10, D1, D2, F1, F2's single points); for one step:
+# runner_converge (A1), runner_relax (A2.1), runner_bands (A2.2), runner_dielectric (A2.3),
+# runner_ref_phases (A3.1), runner_filter (C3), runner_drelax (C5), runner_rank (C6),
+# runner_spread (C7), runner_excite (C9), runner_validate (C10), runner_relaxations (D1),
+# runner_zpl (D2), runner_phases (E1.1), runner_ccd (F1), runner_lineshape (F2); the MACE jobs
+# have blocks of their own (below). A
 # step's own block wins over its group's, and that wins over the settings above, for the
 # keywords they give (a %block partitions in one replaces the whole list).
 # Starting points for CaO:Sb on young-ng - set your own. Young's documentation suggests jobs
@@ -51,15 +52,16 @@ max_nodes    : 1
 pack         : 4               # four side by side on a node, 10 cores each
 max_walltime : 0:20:00
 %endblock runner_converge
-# runner_screen covers every job at the screening settings, but only C2's and C3's single
-# points are in the screening cell now: C5, C6 and C7 work in the electronic cell (432 atoms for
-# CaO), so they get their own blocks below, which win over this one for the keywords they give.
+# runner_screen covers every job at the screening settings: C2's thousands of relaxations, and
+# then the survivors' fewer, longer ones (C5 and C6, in the same cell; C7's single points with
+# k-points, in the screening cell and bigger ones; C9, in the electronic cell), so those get their
+# own blocks below, which win over this one for the keywords they give.
 # C2 here is about 14,000 single-node relaxations (4,709 candidates x 3 charge states), so they go
 # as Slurm job arrays: max_jobs tasks queued at once (Slurm counts each task as a job), topped up
 # with a new array as tasks finish. Check what Young lets you queue first, on a login node:
 #   sacctmgr show assoc user=$USER format=user,account,maxsubmit,maxjobs
 #   scontrol show config | grep -i maxarray
-%block runner_screen           # C2, C3, C5, C6, C7: Gamma-only screening jobs
+%block runner_screen           # C2, C3, C5, C6, C7, C9: the screening settings
 max_restarts : 1
 max_nodes    : 1
 max_walltime : 4:00:00
@@ -69,9 +71,9 @@ max_jobs     : 50             # at most 500 tasks queued at once (UCL caps an ar
 !array_min   : 10             # send another array once this many places are free (default: a
                                #   quarter of array, 125 here): bigger means fewer, bigger
                                #   arrays, but a queue that runs lower while the runner waits.
-                               #   C5, C6 and C7 would inherit it too (capped at their 16)
+                               #   C5, C6, C7 and C9 would inherit it too (capped at their 16)
 %endblock runner_screen
-%block runner_drelax           # C5: relaxations in the electronic cell, phase C's biggest
+%block runner_drelax           # C5: relaxations from C4's distortions, in the screening cell
 max_nodes    : 4
 max_restarts : 3               # a relaxation that runs out of its 24 hours carries on
 max_walltime : 24:00:00
@@ -83,19 +85,25 @@ max_restarts : 3
 max_walltime : 24:00:00
 max_jobs     : 16              # runner_screen's 500 is for C2's thousands
 %endblock runner_rank
-%block runner_excite           # C7: ground and excited states, in the electronic cell
+%block runner_spread           # C7: single points with 2x2x2 k-points, from the screening cell up:
+max_nodes    : 4               #   more memory than the Gamma-only runs (a guess: check C7's
+max_walltime : 12:00:00        #   dry runs)
+max_jobs     : 16              # runner_screen's 500 is for C2's thousands
+%endblock runner_spread
+%block runner_excite           # C9: ground and excited states, in the electronic cell
 max_nodes    : 4
 max_restarts : 3
 max_walltime : 24:00:00
 max_jobs     : 16              # runner_screen's 500 is for C2's thousands
 %endblock runner_excite
-%block runner_production       # C8, D1, D2, F1, F2: the production settings, electronic cell
+%block runner_production       # C10, D1, D2, F1, F2: the production settings, electronic cell
 max_nodes    : 4
 %endblock runner_production
 # On Cirrus (288 cores a node, shared, charged by the core) these were: jobscript : cirrus.sh,
 # cores_per_node : 288, charging : core, max_cores (in place of max_nodes) 288 by default, 64 for
 # runner_host, 16 for runner_converge and 32 for runner_screen, runner_host's max_walltime
-# 1:00:00, no restarts in C5, C6 or C7 beyond runner_screen's one, %block partitions with standard
+# 1:00:00, no restarts in C5, C6, C7 or C9 beyond runner_screen's one, %block partitions with
+# standard
 # 2.6 --qos=standard and highmem 5.3 --qos=standard, and the dry runs with dryrun_partition :
 # standard, dryrun_pack : 32 and dryrun_options : --qos=standard.
 # On a machine that charges whole nodes, such as ARCHER2: jobscript : archer2.sh,
@@ -119,7 +127,7 @@ mace_jobscript : young_ng_mace.sh  # a Slurm template with a {COMMAND} line
 # tens of thousands of relaxations, shared out over at most mace_max_jobs jobs of mace_pack (5)
 # side by side, so the 4 jobs above run 20 at a time. Give B2 more jobs (each is a node: check
 # what Young lets you queue), and the time they need, in its own block (runner_prerelax and
-# runner_distort do the same for C1 and C4, whose relaxations are in the electronic cell). Such
+# runner_distort do the same for C1 and C4). Such
 # a block may give mace_jobscript, mace_pack, mace_max_jobs, mace_threads, mace_python,
 # mace_device and max_walltime, each job's --time (default: the template's):
 %block runner_scan
@@ -137,7 +145,7 @@ max_walltime  : 4:00:00
 !mace_max_jobs  : 8
 !max_walltime   : 4:00:00
 !%endblock runner_scan
-%block runner_distort         # C4: every survivor's distortions in the electronic cell:
+%block runner_distort         # C4: every survivor's distortions in the screening cell:
 mace_max_jobs : 20            #   fewer relaxations than B2's but bigger ones; size it
 max_walltime  : 1:00:00      #   once you know how many survive C3
 %endblock runner_distort

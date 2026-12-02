@@ -102,26 +102,21 @@ dopant_pairs  : same           # two defects of one dopant, e.g. Sb_Ca + Sb_O (t
 # and at least 3 bigger ones within scan_tol of it, R not falling along it by more than scan_tol
 # (a fixed cell only holds a relaxation back). c/N is the energy of the stress the fixed cell
 # holds. B3 uses at most the fourth-largest (the line test needs 3 sizes above the one it
-# picks), and drops a candidate that doesn't converge; B4 goes beyond the largest if it must.
+# picks), and drops a candidate that doesn't converge; B3 goes beyond the largest if no size
+# of the ladder folds the band edges onto Gamma.
 scan          : true
 scan_lengths  : 8 10 12 14 16 18 20 ang
 scan_tol      : 0.05 eV
 scan_test     : line           # line | flat: R within scan_tol of every bigger size's, and the
 scan_edge_tol : 0.05 ang       #   atoms at the cell's edge moved less than this (flat only)
 !scan_unconverged : drop       # drop | largest: what B3 does with a candidate B2 didn't converge
-# B3: the screening cell is the smallest size by which screen_coverage of the candidates have
-# converged (B2; the rest are screened in it too, and summary.txt says what they miss), at least
-# the Gamma-only floor, estimated from the band edges' effective masses (A2.2) for the
-# shallowest deep level (deep_level_margin, below).
+# B3: the screening cell, where C1-C6 run, is the smallest size by which screen_coverage of the
+# candidates have converged (B2; the rest are screened in it too, and summary.txt says what they
+# miss) that folds every band-edge k-point (each valley's symmetry-equivalent copies too) onto
+# Gamma, so its Gamma-point runs see the semilocal gap.
 !screen_coverage : 0.95        # the share of the candidates the cell must take (1: every one)
-!screen_min_image : 12 ang     # the floor yourself (0: none), instead of the estimate
+!screen_min_image : 12 ang     # a floor for its image distance yourself (0: none)
 !supercell : 14 ang            # fix the screening cell (a length, or n: n x transform)
-# B4: the electronic cell, where the survivors go after C3 (C4 to F, all but the optional C8):
-# the smallest size at least as big as the screening cell that folds every band-edge k-point
-# (each valley's symmetry-equivalent copies too) onto Gamma, so a Gamma-point run sees the real
-# gap, and is above the Gamma-only floor for a level electronic_depth from a band edge.
-electronic_depth : 0.25 eV
-!electronic_cell : 20 ang      # fix it: a length, n (n x transform) or screening
 
 # =============================================== C: screening, ground and excited states
 screen_charges   : -1 0 1
@@ -172,9 +167,6 @@ carrier_fraction : 0.2        #   ... and spread over at most this fraction of t
 distort_around  : auto         # auto: a single defect's site, a nearest-neighbour complex's
                                #   centre, else each component in turn | centre | each |
                                #   anchor (the first component, e.g. the dopant) | vacancy
-distort_cell    : electronic   # where everything after C3 works: electronic (B4's cell;
-                               #   C1-C3 screen every candidate in the smaller screening
-                               #   cell) | screening (C4-C6 stay there)
 !%block oxidation_states       # for the number of neighbours to distort
 !Ca +2
 !O  -2
@@ -184,8 +176,16 @@ distort_cell    : electronic   # where everything after C3 works: electronic (B4
 # states.
 distortion_min_gain : 0.05 eV  # a structure counts if it beats the screened one by this
 share_rounds    : 2            # rounds of sharing winning structures between charge states
-keep_structures : 1            # per charge state, on to C7
-# C7: in the electronic cell, at the screening settings. Each charge state's ground state is
+keep_structures : 1            # per charge state, on to C7 and C9
+# C7: the lowest structure C6 kept of each charge state gets a single point with 2x2x2 k-points
+# (Gamma left out) in the screening cell. Its defect levels (the bands on the defect, as C9 finds
+# them below) must each stay on the defect and spread by at most band_spread_tol across the
+# k-points; a charge state whose levels spread runs again in the next size up that folds every
+# band-edge k-point onto Gamma, and so on. C8: the electronic cell, where C9 and phase D run, is
+# the first size in which none spreads (the largest size of the ladder if some still do).
+!band_spread_tol : 0.05 eV     # (D2's band-number check uses it too)
+!electronic_cell : 20 ang      # fix it instead: a length, n (n x transform) or screening
+# C9: in the electronic cell, at the screening settings. Each charge state's ground state is
 # relaxed: a triplet (spin within spin_tol of excite_spin) goes on, a band state is left
 # 'pending' (PBE can't place it), any other only to E. Its defect levels are the bands localised
 # on the defect (participation number at most local_fraction of the atoms), in the gap or up to
@@ -203,10 +203,10 @@ excite_min     : 0.4 eV        # the smallest ZPL (ΔSCF) that passes
 !excite_window : 0.3 3.5 eV    # pass only if the ZPL is in this window
 !excite_min_dw : 0.05          # pass only if the 1D Debye-Waller estimate is at least this
 excite_relax   : true          # relax the excited state (the ZPL); false: vertical energy
-!%block excite_overrides       # any other .param keywords for C7's runs
+!%block excite_overrides       # any other .param keywords for C9's runs
 !deltascf_smearing : 0.01
 !%endblock excite_overrides
-# C8 (optional): a test of the screening cell's finite-size error, which C3's hull rests on.
+# C10 (optional): a test of the screening cell's finite-size error, which C3's hull rests on.
 # Each defect named here is relaxed in each charge state C6 kept (its lowest structure; band
 # states left out) at the production settings (production_overrides, with the stress on) in the
 # screening cell and in the next validate_sizes sizes up. The line E_inf + b/N through the bigger
@@ -224,17 +224,17 @@ excite_relax   : true          # relax the excited state (the ZPL); false: verti
 !%endblock elastic_constants   #   (e.g. PBE's) are better, as the stress comes from it
 
 # ======================================================================= D: production
-# D1: every charge state of each defect C7 passes (and of every native defect) relaxed at the
+# D1: every charge state of each defect C9 passes (and of every native defect) relaxed at the
 # production settings (A1's cut-off and k-points), in the electronic cell, with the pristine
-# cell's single point. D2: the production ΔSCF of C7's excitations. A single point with the
+# cell's single point. D2: the production ΔSCF of C9's excitations. A single point with the
 # bands' weights first checks that each constrained band keeps its number at every k-point
-# (inside the gap, spread less than band_spread_tol); where it doesn't, the ΔSCF runs at Gamma.
+# (inside the gap, spread less than band_spread_tol, C7's); where it doesn't, the ΔSCF runs at
+# Gamma.
 %block production_overrides
 geom_energy_tol : 5e-6
 elec_energy_tol : 5e-7
 geom_max_iter   : 100
 %endblock production_overrides
-!band_spread_tol : 0.05 eV
 freeze_radius : 0              # (untested idea) fix the atoms further than this (Ang) from
                                #   every component of the defect, in D1
 # ======================================================================= E: thermodynamics
@@ -243,8 +243,7 @@ gap : 7.09 eV                  # band gap for the Fermi-level range of C3, E3 an
                                #   the screening cell's in C3, A2.2's in E): CaO's measured one
 !fermi_temperature  : 1000 K   # self-consistent Fermi level at this temperature
 !quench_temperature : 300 K    # ... with the defects frozen in, then at this one
-deep_level_margin : 0.5 eV     # E4: a level this far from both band edges is "deep" (B3's
-                               #   Gamma-only floor is for a level this deep)
+deep_level_margin : 0.5 eV     # E4: a level this far from both band edges is "deep"
 # E3 finds the Fermi level of each set of dopants on its own (the native defects alone, with
 # each dopant, and with each mix that one defect brings), and E4 sends on to F each excitation
 # that passed D2 whose charge state is the lowest for some Fermi level in the gap.
