@@ -5317,6 +5317,9 @@ MACE_RATTLE_RADIUS, MACE_RATTLE_SEED = 4.0, 11
 # C9, D2: the smallest Kohn-Sham step taken as an excitation (it skips a degenerate partner level),
 # eV; and a mode's energy from a curvature, hbar sqrt(eV / (amu Ang^2)), in eV
 KS_STEP_MIN = 0.1
+# local_measure: the defect's region, without local_radius, is the atoms within this many host
+# nearest-neighbour distances of one of its components (in rock salt, the first two shells)
+LOCAL_RADIUS_BONDS = 1.5
 HW_UNIT = 0.0646541
 # B3: how far beyond the ladder (in steps of FOLD_STEP Ang, at most FOLD_TRIES of them) to look
 # for a screening cell that folds every band-edge k-point onto Gamma
@@ -5470,6 +5473,8 @@ PROJECT_KEYWORDS = {
     "excite_min": (_num("eV"), 0.4), "excite_relax": (_b, True),
     "excite_overrides": ("kv", {}), "excite_spin": (_spin_or_any, 2.0),
     "spin_tol": (_num(), 0.3), "local_fraction": (_num(), 0.2),
+    "local_rule": (_choice("participation", "either", "enhancement"), "participation"),
+    "local_radius": (_num("ang", "A"), None), "local_enhancement": (_num(), 3.0),
     "excite_reach": (_num("eV"), 1.0), "excite_min_dw": (_num(), None),
     "validate": (_b, False), "validate_tol": (_num("eV"), 0.05),
     "validate_defects": (_w, []), "validate_sizes": (_num(cast=int), 3),
@@ -5791,7 +5796,8 @@ def read_project(path, run_path):
     for key in ("pair_max_distance", "scan_tol", "scan_edge_tol", "band_spread_tol",
                 "configuration_margin", "converge_tol", "mace_fmax", "excite_min",
                 "validate_tol", "lineshape_sigma", "lineshape_gamma", "lineshape_amplitude",
-                "lineshape_delta", "ref_kspacing_factor"):
+                "lineshape_delta", "ref_kspacing_factor", "local_radius",
+                "local_enhancement"):
         if getattr(s, key) is not None and getattr(s, key) <= 0:
             die(f"{name}: {key} must be greater than 0")
     for key in ("mace_threads", "mace_steps", "mace_pack", "mace_max_jobs", "validate_sizes",
@@ -7503,6 +7509,94 @@ def participation(pw, k=0):
         sq = (per_atom ** 2).sum(axis=1)
         out.append(np.where(sq > 0, tot ** 2 / np.where(sq > 0, sq, 1), np.inf))
     return out
+
+
+# Each band's weight on each atom at one k-point of a .pdos_weights (read_pdos_weights), in the
+# order of atoms (the structure the run was given): the absolute weights summed over the atom's
+# orbitals. An orbital's atom is its species number and rank: CASTEP numbers the species by
+# increasing atomic number and ranks the atoms of a species in the .cell's order, which is atoms'
+# own order within each species (write_cell, castep_order). Returns [spin] -> array (bands x
+# atoms), or None when the file's species or their atom counts don't match atoms.
+#   Called by: local_measure()
+def atom_weights(pw, atoms, k=0):
+    syms = atoms.get_chemical_symbols()
+    els = sorted(set(syms), key=lambda s: atomic_numbers[s])
+    where = {s: [i for i, x in enumerate(syms) if x == s] for s in els}
+    spec, rank = np.asarray(pw["species"], int), np.asarray(pw["rank"], int)
+    if spec.min() < 1 or spec.max() > len(els):
+        return None
+    for j, s in enumerate(els):
+        if len(set(rank[spec == j + 1].tolist())) != len(where[s]):
+            return None
+    idx = np.array([where[els[s - 1]][r - 1] if 1 <= r <= len(where[els[s - 1]]) else -1
+                    for s, r in zip(spec, rank)])
+    if (idx < 0).any():
+        return None
+    out = []
+    for w in pw["weights"][k]:
+        per = np.zeros((w.shape[0], len(atoms)))
+        np.add.at(per.T, idx, np.abs(w).T)
+        out.append(per)
+    return out
+
+
+# The radius (Ang) of the defect's region for local_measure: local_radius, or LOCAL_RADIUS_BONDS
+# times the host's nearest-neighbour distance (kept on the project once worked out).
+#   Called by: local_measure()
+#   Calls:     host_supercell()
+def local_radius(p):
+    if p.s.local_radius:
+        return p.s.local_radius
+    if getattr(p, "_host_bond", None) is None:
+        host = host_supercell(p.host(), 3 * np.eye(3, dtype=int))
+        p._host_bond = float(np.sort(host.get_all_distances(mic=True)[0])[1])
+    return LOCAL_RADIUS_BONDS * p._host_bond
+
+
+# How much of each band sits on the defect, at one k-point: the share of the band's weight on the
+# atoms within local_radius of any of the defect's points (its components' sites, a vacancy's
+# included; nearest images), over those atoms' share of the cell's atoms. This local enhancement
+# is 1 for a band spread evenly through the cell and up to 1 / (that share) for one wholly on the
+# defect. Unlike the participation number it says where a band is (a shallow state spread over
+# tens of atoms around the defect has a high one, a host band over as many atoms elsewhere a low
+# one), and it degrades gently where a level inside a band mixes with the host's states at its
+# energy: shared by n bands, each band's enhancement falls by about n, while each spreads through
+# the cell, so its participation number jumps to hundreds of atoms. points: cartesian, in atoms'
+# cell. Returns [spin] -> array (bands), or None (no points, the weights couldn't be placed on
+# atoms, or the region is empty or the whole cell).
+#   Called by: band_state_test(), level_spread(), step_excite(), step_zpl(), zpl_bands_ok()
+#   Calls:     atom_weights(), local_radius()
+def local_measure(p, pw, atoms, points, k=0):
+    from ase.geometry import find_mic
+    if not points:
+        return None
+    per = atom_weights(pw, atoms, k)
+    if per is None:
+        return None
+    pos, radius = atoms.get_positions(), local_radius(p)
+    near = np.zeros(len(atoms), bool)
+    for pt in points:
+        near |= find_mic(pos - np.asarray(pt, float), atoms.cell, pbc=True)[1] <= radius + 1e-6
+    share = near.mean()
+    if share == 0 or share == 1:
+        return None
+    out = []
+    for w in per:
+        tot, loc = w.sum(axis=1), w[:, near].sum(axis=1)
+        out.append(np.where(tot > 0, loc / np.where(tot > 0, tot, 1), 0.0) / share)
+    return out
+
+
+# Whether a band is on the defect: its participation number P (atoms) at most limit, its local
+# enhancement E (local_measure) at least local_enhancement, or either, as local_rule says; by P
+# alone when E is None (the weights couldn't be placed on atoms).
+#   Called by: band_state_test(), defect_levels()
+def on_defect(p, P, limit, E):
+    by_p = bool(P <= limit)
+    if E is None or p.s.local_rule == "participation":
+        return by_p
+    by_e = bool(E >= p.s.local_enhancement)
+    return by_e if p.s.local_rule == "enhancement" else (by_p or by_e)
 
 
 # The number of occupied bands in each spin channel of a .bands (read_bands). From the electron
@@ -10935,11 +11029,15 @@ def carrier_bands(b, vbm, cbm, margin):
 # in a band. A single point that gave no usable energy, bands or weights can't judge it, and it is
 # carried on; one whose carriers all went into gap levels there is bound at that structure, and is
 # carried on too. Returns {ok, depth (eV, the deepest carrier), P (atoms, the most spread), limit
-# (carrier_fraction x nat), why}.
+# (carrier_fraction x nat), why}. With points (the defect's, in the run's cell), also E: the least
+# local enhancement of the carriers' bands (local_measure), and on_defect judges each carrier by
+# local_rule (participation, the default: by P alone, E only reported).
 #   Called by: step_filter()
-#   Calls:     carrier_bands(), participation(), read_bands(), read_pdos_weights()
-def band_state_test(p, r, calc, nat, host):
-    out = {"ok": True, "depth": None, "P": None, "limit": round(p.s.carrier_fraction * nat, 1)}
+#   Calls:     carrier_bands(), local_measure(), on_defect(), participation(), read_bands(),
+#              read_pdos_weights()
+def band_state_test(p, r, calc, nat, host, points=None):
+    out = {"ok": True, "depth": None, "P": None, "E": None,
+           "limit": round(p.s.carrier_fraction * nat, 1)}
     bands = calc.dir / f"{calc.seed}.bands"
     pw = read_pdos_weights(calc.dir / f"{calc.seed}.pdos_weights")
     if r["status"] != "done" or r["energy"] is None or not r["scf_converged"]:
@@ -10960,13 +11058,23 @@ def band_state_test(p, r, calc, nat, host):
         return out
     depth = max(x["depth"] for x in carriers)
     spread = max(float(P[x["spin"]][x["band"]]) for x in carriers)
-    out.update(depth=round(depth, 3), P=round(spread, 1))
+    local = local_measure(p, pw, calc.atoms, points) if points else None
+    E = {(x["spin"], x["band"]): float(local[x["spin"]][x["band"]]) for x in carriers
+         if x["band"] < len(local[x["spin"]])} if local else {}
+    least = min(E.values()) if len(E) == len(carriers) else None
+    out.update(depth=round(depth, 3), P=round(spread, 1),
+               E=None if least is None else round(least, 2))
+    on = all(on_defect(p, float(P[x["spin"]][x["band"]]), p.s.carrier_fraction * nat,
+                       E.get((x["spin"], x["band"]))) for x in carriers)
     if depth > p.s.carrier_reach:
         out.update(ok=False, why=f"left out: {depth:.2f} eV inside the band (carrier_reach "
                                  f"{p.s.carrier_reach:g} eV)")
-    elif spread > p.s.carrier_fraction * nat:
+    elif not on:
         out.update(ok=False, why=f"left out: spread over {spread:.0f} atoms (carrier_fraction "
-                                 f"{p.s.carrier_fraction:g} of {nat}: {out['limit']:g})")
+                                 f"{p.s.carrier_fraction:g} of {nat}: {out['limit']:g})"
+                                 + ("" if least is None or p.s.local_rule == "participation" else
+                                    f", local enhancement {least:.1f} (local_enhancement "
+                                    f"{p.s.local_enhancement:g})"))
     else:
         out["why"] = "carried on"
     return out
@@ -11167,7 +11275,7 @@ def step_filter(p):
             return None
         for name, (cid, q, nat) in which.items():
             judged[(cid, q)] = band_state_test(p, res["jobs"][name], res["calcs"][name], nat,
-                                               host)
+                                               host, p.out("prerelax")["defects"][cid]["points"])
 
     survivors, rows, brows = [], [], []
     for cid in sorted(cands):
@@ -11224,6 +11332,7 @@ def step_filter(p):
                 brows.append([cid, f"{q:+d}", carriers_text(best[cid][q]),
                               "" if not t or t["depth"] is None else t["depth"],
                               "" if not t or t["P"] is None else f"{t['P']:g} / {t['limit']:g}",
+                              "" if not t or t.get("E") is None else t["E"],
                               t["why"] if t else "left out: not one charge beyond the state "
                                                  "stable at its band edge"])
         if not why:
@@ -11258,12 +11367,22 @@ def step_filter(p):
                          f"states carried on (distort_charges : {p.s.distort_charges}): {carry}")
     if brows:
         table += "\n" + format_table(
-            ["id", "q", "carriers", "depth/eV", "spread/atoms (limit)", "verdict"], brows,
+            ["id", "q", "carriers", "depth/eV", "spread/atoms (limit)", "local enh.",
+             "verdict"], brows,
             "The band states: carried on if one charge beyond the state stable at that band "
             "edge, with each carrier at most carrier_reach "
-            f"({p.s.carrier_reach:g} eV) inside its band and spread over at most carrier_fraction "
-            f"({p.s.carrier_fraction:g}) of the cell's atoms, from a single point of the screened "
-            "structure with the band weights (C_screen/jobs/filter)")
+            f"({p.s.carrier_reach:g} eV) inside its band and "
+            + ("spread over at most carrier_fraction "
+               f"({p.s.carrier_fraction:g}) of the cell's atoms"
+               if p.s.local_rule == "participation"
+               else f"on the defect by local_rule : {p.s.local_rule} (carrier_fraction "
+                    f"{p.s.carrier_fraction:g}, local_enhancement {p.s.local_enhancement:g})")
+            + ", from a single point of the screened structure with the band weights "
+            "(C_screen/jobs/filter). local enh.: the carriers' least local enhancement, their "
+            f"share of their weight within {local_radius(p):.2f} A of the defect over those "
+            "atoms' share of the cell (1 if spread evenly, at most 1 over that share)"
+            + (" - reported only (local_rule : participation)" if p.s.local_rule == "participation"
+               else ""))
     charges = sorted({abs(q) for st in best.values() for q in st if q})
     if charges:                    # what the hull's corrections add, in this cell
         table += (f"\nCharge corrections in the screening cell ({p.s.charge_correction}"
@@ -12100,24 +12219,30 @@ def is_native(cand, host_elements):
 
 
 # The defect levels of a ground state at one k-point (Gamma in C9): every band within reach (eV)
-# of the host's band edges (vbm, cbm: a pristine run at the same settings) whose participation
-# number (participation, P) is at most fraction x nat (the cell's atoms): localised on the defect,
-# whether inside the gap or inside a band (a resonance, where a semilocal gap can push a level).
-# Each: {spin, band (from 1, in its spin channel, as CASTEP counts), e (eV above the VBM),
-# occupied, P, where ('gap', 'valence band' or 'conduction band')}.
+# of the host's band edges (vbm, cbm: a pristine run at the same settings) that is localised on
+# the defect, whether inside the gap or inside a band (a resonance, where a semilocal gap can push
+# a level): its participation number (participation, P) at most fraction x nat (the cell's atoms),
+# or, with local (local_measure's, at this k-point) and p, as on_defect and local_rule say. Each:
+# {spin, band (from 1, in its spin channel, as CASTEP counts), e (eV above the VBM), occupied, P,
+# where ('gap', 'valence band' or 'conduction band'), and with local E (its local enhancement)}.
 #   Called by: level_spread(), step_excite(), step_zpl(), zpl_bands_ok()
-#   Calls:     occupied_bands()
-def defect_levels(b, P, nat, vbm, cbm, reach, fraction, k=0):
+#   Calls:     occupied_bands(), on_defect()
+def defect_levels(b, P, nat, vbm, cbm, reach, fraction, k=0, local=None, p=None):
     occ, out = occupied_bands(b), []
     for s in range(b["nspin"]):
+        E = local[s] if local else None
         for n, e in enumerate(b["eig"][s, k]):
             if not np.isfinite(e) or not vbm - reach <= e <= cbm + reach or n >= len(P[s]):
                 continue
-            if P[s][n] <= fraction * nat:
-                out.append({"spin": s, "band": n + 1, "e": round(float(e - vbm), 4),
-                            "occupied": n < occ[s], "P": round(float(P[s][n]), 2),
-                            "where": "gap" if vbm < e < cbm else
-                                     ("valence band" if e <= vbm else "conduction band")})
+            en = None if E is None or n >= len(E) else float(E[n])
+            if on_defect(p, P[s][n], fraction * nat, en) if p else P[s][n] <= fraction * nat:
+                lv = {"spin": s, "band": n + 1, "e": round(float(e - vbm), 4),
+                      "occupied": n < occ[s], "P": round(float(P[s][n]), 2),
+                      "where": "gap" if vbm < e < cbm else
+                               ("valence band" if e <= vbm else "conduction band")}
+                if en is not None:
+                    lv["E"] = round(en, 2)
+                out.append(lv)
     return out
 
 
@@ -12141,7 +12266,8 @@ def transitions(levels):
         c = min(up, key=lambda lv: lv["e"])
         out.append({"spin": s, "from_band": a["band"], "to_band": c["band"], "e_from": a["e"],
                     "e_to": c["e"], "step": round(c["e"] - a["e"], 4), "P_from": a["P"],
-                    "P_to": c["P"], "where_to": c["where"]})
+                    "P_to": c["P"], "E_from": a.get("E"), "E_to": c.get("E"),
+                    "where_to": c["where"]})
     return out
 
 
@@ -12297,13 +12423,14 @@ def dscf_result(p, r, calc, ex, e_gs, gs_atoms, nat, relaxed, structdir, emin, w
 # C7's measurement of one ground state's single point (its batch result r and Calc calc) in a cell
 # of nat atoms, against that cell's pristine band edges at Gamma (vbm, cbm): its defect levels at
 # the first k-point (defect_levels, as C9 finds them: localised on the defect, in the gap or up to
-# excite_reach inside a band), each followed across the k-points: whether it is localised at every
+# excite_reach inside a band; with points, the defect's in that cell, by local_rule), each followed
+# across the k-points: whether it is localised at every
 # one (if not, it crosses a host band somewhere: not flat), its mean over the k-points (by their
 # weights; eV above the VBM) and its spread (its highest less its lowest). Returns {'flat': True,
 # False, or None when it couldn't be measured; 'levels'; 'spread' (the largest); 'why'}.
 #   Called by: step_spread()
-#   Calls:     defect_levels(), participation(), read_bands(), read_pdos_weights()
-def level_spread(p, r, calc, nat, vbm, cbm):
+#   Calls:     defect_levels(), local_measure(), participation(), read_bands(), read_pdos_weights()
+def level_spread(p, r, calc, nat, vbm, cbm, points=None):
     bands = calc.dir / f"{calc.seed}.bands"
     if r["status"] != "done" or r["energy"] is None or not r["scf_converged"]:
         return {"flat": None, "levels": [], "spread": None,
@@ -12318,7 +12445,9 @@ def level_spread(p, r, calc, nat, vbm, cbm):
         return {"flat": None, "levels": [], "spread": None,
                 "why": "not measured: no band weights at every k-point"}
     found = [defect_levels(b, participation(pw, k), nat, vbm, cbm, p.s.excite_reach,
-                           p.s.local_fraction, k) for k in range(nk)]
+                           p.s.local_fraction, k,
+                           local_measure(p, pw, calc.atoms, points, k) if points else None, p)
+             for k in range(nk)]
     at = [{(lv["spin"], lv["band"]) for lv in f} for f in found]
     w = np.asarray(b["weights"], float)
     w = w / w.sum() if w.sum() > 0 else np.full(nk, 1.0 / nk)
@@ -12385,8 +12514,10 @@ def step_spread(p):
         jobs = [lean({"name": "host", "atoms": host, "kind": "sp", "kgrid": [1, 1, 1],
                       "symmetry": True, "overrides": {k: v for k, v in screen_overrides(p).items()
                                                       if k != "geom_max_iter"}})]
+        points = {}
         for t in left:
             atoms, info = into_cell(p, t, prim, cands, P)
+            points[f"{t['cand']}_{qtag(t['q'])}"] = info["points"]
             job = screen_job(p, f"{t['cand']}_{qtag(t['q'])}", atoms, info, t["q"],
                              start_spin(atoms, t["q"], t["spin"]))
             job.update(kind="sp", kgrid=list(SPREAD_KGRID),
@@ -12406,7 +12537,8 @@ def step_spread(p):
         still = []
         for t in left:
             name = f"{t['cand']}_{qtag(t['q'])}"
-            m = level_spread(p, res["jobs"][name], res["calcs"][name], nat, vbm, cbm)
+            m = level_spread(p, res["jobs"][name], res["calcs"][name], nat, vbm, cbm,
+                             points[name])
             states[(t["cand"], t["q"])]["sizes"][c["tag"]] = m
             if m["flat"] is None:
                 log(f"WARNING: C7: {t['cand']} {cands[t['cand']]['name']} q {t['q']:+d} in "
@@ -12608,7 +12740,8 @@ def step_excite(p):
         name = f"{cid}_{qtag(q)}_gs"
         sp_jobs[name] = (cid, q, excite_job(p, name, atoms, infos[g["job"]], q,
                                             start_spin(atoms, q, g["spin"]), "sp",
-                                            {"pdos_calculate_weights": "true"}))
+                                            {"pdos_calculate_weights": "true"}),
+                         infos[g["job"]]["points"])
     ex_jobs, plan = [], {}
     if sp_jobs:
         res2 = p.batch(f"{PHASE_DIRS['C']}/jobs/excite_gs", [x[2] for x in sp_jobs.values()],
@@ -12616,7 +12749,7 @@ def step_excite(p):
         if not res2["complete"]:
             return None
         exdir = d / "jobs" / "excite"
-        for name, (cid, q, job) in sp_jobs.items():
+        for name, (cid, q, job, points) in sp_jobs.items():
             e, r, calc = states[(cid, q)], res2["jobs"][name], res2["calcs"][name]
             bands = calc.dir / f"{calc.seed}.bands"
             pw = read_pdos_weights(calc.dir / f"{calc.seed}.pdos_weights")
@@ -12630,7 +12763,8 @@ def step_excite(p):
             b = read_bands(bands)
             e["energy_gs"] = r["energy"]
             e["levels"] = defect_levels(b, participation(pw), nat, vbm, cbm, p.s.excite_reach,
-                                        p.s.local_fraction)
+                                        p.s.local_fraction, 0,
+                                        local_measure(p, pw, calc.atoms, points), p)
             e["transitions"] = transitions(e["levels"])
             if not e["transitions"]:
                 e.update(verdict="none", why="no occupied and empty defect level in one spin "
@@ -12681,6 +12815,9 @@ def step_excite(p):
                          ex["step"] if ex else None,
                          (f"{ex['P_from']:.0f}/{ex['P_to']:.0f}" + (
                              "" if ex["where_to"] == "gap" else " (in band)")) if ex else "",
+                         (f"{ex['E_from']:.1f}/{ex['E_to']:.1f}"
+                          if ex and ex.get("E_from") is not None and ex.get("E_to") is not None
+                          else ""),
                          ex.get("energy") if ex else None, ex.get("E_abs") if ex else None,
                          ex.get("dq") if ex else None, ex.get("S") if ex else None,
                          ex.get("DW") if ex else None,
@@ -12697,12 +12834,19 @@ def step_excite(p):
             out.append(dict(t0, excite=[]))
     what = "ZPL" if p.s.excite_relax else "vertical E"
     table = format_table(["id", "defect", "q", "spin", "flags", "spin: bands", "KS step/eV",
-                          "P from/to", f"{what}/eV", "E_abs/eV", "dQ/amu^0.5 A", "S (1D)",
-                          "DW (1D)", "verdict", "on to D"], rows,
+                          "P from/to", "local enh. from/to", f"{what}/eV", "E_abs/eV",
+                          "dQ/amu^0.5 A", "S (1D)", "DW (1D)", "verdict", "on to D"], rows,
                          f"Excited states in the electronic cell ({p.out('electronic')['tag']}) at "
-                         "the screening settings: defect levels are bands on at most "
-                         f"{p.s.local_fraction:g} of the {nat} atoms (P: the atoms each spreads "
-                         "over); S and DW are 1D estimates (DW a lower bound)"
+                         "the screening settings: defect levels are bands "
+                         + (f"on at most {p.s.local_fraction:g} of the {nat} atoms"
+                            if p.s.local_rule == "participation" else
+                            f"on the defect by local_rule : {p.s.local_rule} (local_fraction "
+                            f"{p.s.local_fraction:g} of {nat} atoms, local_enhancement "
+                            f"{p.s.local_enhancement:g})")
+                         + " (P: the atoms each spreads over; local enh.: its share of its "
+                         f"weight within {local_radius(p):.2f} A of the defect over those atoms' "
+                         "share of the cell, 1 if spread evenly, at most 1 over that share); S and "
+                         "DW are 1D estimates (DW a lower bound)"
                          + (f"; window {p.s.excite_window[0]:g}-{p.s.excite_window[1]:g} eV"
                             if p.s.excite_window else ""))
     js = {cid: {} for cid, _ in states}
@@ -13161,16 +13305,18 @@ def step_relaxations(p):
 # k-point) pick the same two orbitals everywhere: at each k-point the same excitation in the same
 # spin channel must come out (defect_levels and transitions there), and each of its two bands must
 # spread by less than band_spread_tol across the k-points. b: the .bands; pw: the .pdos_weights.
+# With atoms and points (the run's structure and the defect's points), the levels by local_rule.
 # Returns (ok, why not).
 #   Called by: step_zpl()
-#   Calls:     defect_levels(), participation(), transitions()
-def zpl_bands_ok(p, b, pw, nat, vbm, cbm, ex):
+#   Calls:     defect_levels(), local_measure(), participation(), transitions()
+def zpl_bands_ok(p, b, pw, nat, vbm, cbm, ex, atoms=None, points=None):
     nk = len(b["kpts"])
     if pw is None or len(pw["weights"]) != nk:
         return False, "no band weights at every k-point"
     for k in range(nk):
         lv = defect_levels(b, participation(pw, k), nat, vbm, cbm, p.s.excite_reach,
-                           p.s.local_fraction, k)
+                           p.s.local_fraction, k,
+                           local_measure(p, pw, atoms, points, k) if points else None, p)
         tr = [x for x in transitions(lv) if x["spin"] == ex["spin"]]
         if not tr or (tr[0]["from_band"], tr[0]["to_band"]) != (ex["from_band"], ex["to_band"]):
             return False, f"the excitation's bands change at k-point {k + 1}"
@@ -13212,13 +13358,14 @@ def step_zpl(p):
     Pe = np.array(e1["cell"]["matrix"])
     nat = len(host_supercell(prim, Pe))
     vbm, cbm = e1["edges"]["vbm"], e1["edges"]["cbm"]
-    infos = {}
+    infos, points = {}, {}
 
     # A single point of a relaxed ground state with the bands' weights (Gamma-only if gamma).
     def gs_job(r, gamma):
         atoms = load_cell(p, r["final"])
         name = f"{r['cand']}_{qtag(r['q'])}_gs" + ("_G" if gamma else "")
         info = build_defect(prim, Pe, cands[r["cand"]]["comps"], r["cand"])[1]
+        points[name] = info["points"]
         job, _ = production_job(p, name, atoms, info, r["q"],
                                 start_spin(atoms, r["q"], r["spin_final"]))
         job.pop("cell_extra", None)
@@ -13238,8 +13385,10 @@ def step_zpl(p):
         if not bands.exists() or pw is None:
             return [], None, None, "no .bands or .pdos_weights file"
         b = read_bands(bands)
+        pts = points.get(calc.name)
         lv = defect_levels(b, participation(pw), nat, vbm, cbm, p.s.excite_reach,
-                           p.s.local_fraction)
+                           p.s.local_fraction, 0,
+                           local_measure(p, pw, calc.atoms, pts) if pts else None, p)
         want = {x["spin"] for x in r["excite"]}
         exs = [x for x in transitions(lv) if x["spin"] in want]
         return exs, b, pw, "" if exs else "the excitation isn't found at the production settings"
@@ -13263,7 +13412,8 @@ def step_zpl(p):
         if not exs:
             st["why"] = why
             continue
-        fails = [w for ok, w in (zpl_bands_ok(p, b, pw, nat, vbm, cbm, ex) for ex in exs)
+        fails = [w for ok, w in (zpl_bands_ok(p, b, pw, nat, vbm, cbm, ex, calc.atoms,
+                                              points.get(name)) for ex in exs)
                  if not ok]
         if fails:
             st["why_gamma"] = fails[0]
@@ -14544,7 +14694,8 @@ STEPS = [
     Step("filter", "C3", "defect hull, sites and property filters", step_filter,
          keys=SCREEN_KEYS + ("hull_margin", "site_margin", "require_gap_states", "require_spin",
                              "require_bound", "distort_charges", "charge_correction", "excite",
-                             "gap", "charge_margin", "carrier_reach", "carrier_fraction"),
+                             "gap", "charge_margin", "carrier_reach", "carrier_fraction",
+                             "local_rule", "local_radius", "local_enhancement"),
          needs=("screen", "dielectric", "prerelax", "ref_limits"),
          owns=("C_screen/jobs/filter",),
          version=4),          # 1: the relevant charge states (band states judged); 2: the sites
@@ -14576,7 +14727,7 @@ STEPS = [
     Step("spread", "C7", "how far the survivors' defect levels spread across k-points, from the "
          "screening cell up (sizes the electronic cell)", step_spread,
          keys=SCREEN_KEYS + ("band_spread_tol", "local_fraction", "excite_reach",
-                             "electronic_cell"),
+                             "electronic_cell", "local_rule", "local_radius", "local_enhancement"),
          needs=("rank", "choose", "generate", "relax", "converge"),
          owns=("C_screen/jobs/spread",), version=1),
     Step("electronic", "C8", "the electronic cell (the first size where no survivor's defect "
@@ -14586,7 +14737,8 @@ STEPS = [
          "cell", step_excite,
          keys=SCREEN_KEYS + ("excite", "excite_window", "excite_min", "excite_relax",
                              "excite_overrides", "excite_spin", "spin_tol", "local_fraction",
-                             "excite_reach", "excite_min_dw"),
+                             "excite_reach", "excite_min_dw",
+                             "local_rule", "local_radius", "local_enhancement"),
          needs=("rank", "electronic", "choose", "generate", "relax", "converge"),
          owns=("C_screen/jobs/excite_relax", "C_screen/jobs/excite_gs", "C_screen/jobs/excite",
                "C_screen/structures/excite_relax", "C_screen/structures/excite"),
@@ -14606,7 +14758,7 @@ STEPS = [
     Step("zpl", "D2", "production ΔSCF of the excitations C9 passed (ZPL, dQ)", step_zpl,
          keys=("production_overrides", "excite_overrides", "excite_relax", "excite_min",
                "excite_window", "excite_min_dw", "excite_reach", "local_fraction",
-               "band_spread_tol", "energy"),
+               "band_spread_tol", "energy", "local_rule", "local_radius", "local_enhancement"),
          needs=("relaxations", "generate", "relax", "converge"),
          owns=("D_production/jobs/zpl_gs", "D_production/jobs/zpl_gs_gamma",
                "D_production/jobs/zpl", "D_production/structures/zpl")),
@@ -14835,6 +14987,13 @@ excite_spin    : 2             # CASTEP's spin: 2 = triplet; any: every spin sta
 !spin_tol      : 0.3
 !local_fraction : 0.2
 !excite_reach  : 1.0 eV
+# How a band counts as on the defect (C3's band states, C7, C9, D2): its participation number,
+# its local enhancement (its share of its weight on the atoms within local_radius of the defect,
+# over those atoms' share of the cell: 1 if spread evenly), or either. The enhancement is always
+# reported beside the participation number; local_rule decides whether it counts.
+!local_rule    : participation # participation | either | enhancement
+!local_radius  : 3.6 ang       # (default 1.5 host nearest-neighbour distances)
+!local_enhancement : 3
 excite_min     : 0.4 eV
 !excite_window : 0.3 3.5 eV    # pass only if the ZPL is in this window
 !excite_min_dw : 0.05          # pass only if the 1D Debye-Waller estimate is at least this

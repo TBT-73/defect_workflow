@@ -199,6 +199,13 @@ excite_spin    : 2             # CASTEP's spin: 2 = triplet; any: every spin sta
 !spin_tol      : 0.3
 !local_fraction : 0.2
 !excite_reach  : 1.0 eV
+# How a band counts as on the defect (C3's band states, C7, C9, D2): its participation number,
+# its local enhancement (its share of its weight on the atoms within local_radius of the defect,
+# over those atoms' share of the cell: 1 if spread evenly), or either. The enhancement is always
+# reported beside the participation number; local_rule decides whether it counts.
+!local_rule    : participation # participation | either | enhancement
+!local_radius  : 3.6 ang       # (default 1.5 host nearest-neighbour distances)
+!local_enhancement : 3
 excite_min     : 0.4 eV        # the smallest ZPL (ΔSCF) that passes
 !excite_window : 0.3 3.5 eV    # pass only if the ZPL is in this window
 !excite_min_dw : 0.05          # pass only if the 1D Debye-Waller estimate is at least this

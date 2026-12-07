@@ -1080,7 +1080,9 @@ queue (the single points, then the charged runs), and `--prepare-only` prepares 
      C2 counts them in (from `level_margin` inside a band edge onwards); the state goes on if
      the deepest lies at most `carrier_reach` (1 eV) inside its band and none is spread over
      more than `carrier_fraction` (0.2) of the cell's atoms (the participation number, as C9
-     counts it). A single point that fails, or whose carriers settle in gap levels, carries the
+     counts it). With `local_rule : either` or `enhancement`, the local enhancement (C9, below)
+     judges the carriers too; C3's table gives the carriers' least enhancement beside P whatever
+     the rule. A single point that fails, or whose carriers settle in gap levels, carries the
      state on unjudged.
 
    Only a band state carried on keeps a candidate that fails the property filters (pending) or
@@ -1238,7 +1240,23 @@ screening settings (Γ, `screen_cutoff`, `%block screen_overrides`, with `metals
    `pdos_calculate_weights : true`, which writes each band's weight on every atom
    (`<seed>.pdos_weights`). A band's participation number P = (Σ w)² / Σ w² (over the atoms)
    counts the atoms it spreads over, and a band with P at most `local_fraction` (0.2) of the
-   cell's atoms is localised on the defect. The defect levels are the localised bands in the gap
+   cell's atoms is localised on the defect. Beside P, each band's *local enhancement* comes from
+   the same weights: its share of its weight on the atoms within `local_radius` of any of the
+   defect's components (by default 1.5 host nearest-neighbour distances: in rock salt, the first
+   two shells around each, a vacant site included), over those atoms' share of the cell. It is 1
+   for a band spread evenly through the cell and at most 1 over that share for one wholly on the
+   defect: about 8 for a nearest-neighbour pair in a 215-atom cell, 12 in a 320-atom one, so a
+   threshold for it is a threshold for that cell size. Unlike P it says where a band is (a
+   shallow state spread over tens of atoms around the defect scores high, a host band over as
+   many atoms elsewhere low), and it holds up where a level inside a band mixes with the host's
+   states at its energy: shared by n bands, each band's enhancement falls by about n, while each
+   also spreads through the cell and its P jumps to hundreds of atoms. `local_rule` decides
+   whether it counts: `participation` (the default) by P alone, the enhancement only reported
+   (C3's and C9's tables give both, to compare); `either`, P or an enhancement of at least
+   `local_enhancement` (3); `enhancement`, that alone. C7 and D2 find the levels the same way.
+   The weights are placed on atoms by CASTEP's numbering: species by increasing atomic number,
+   atoms within a species in the `.cell`'s order; a file whose counts don't match the structure
+   gets P alone. The defect levels are the localised bands in the gap
    or up to `excite_reach` (1 eV) inside a band: PBE's gap is far too narrow (CaO: 3.6 eV,
    against 7.1 eV measured), and pushes many empty defect levels into the conduction band, where
    they are still resonances localised on the defect. Choosing levels by their localisation
@@ -1594,7 +1612,7 @@ results change. CASTEP jobs whose inputs have not changed are reused, not repeat
 - **I**: [`interstitials`](#b-candidates-and-the-screening-cell) (B)
 - **J**: [`jobscript`](#runner-settings) (runner)
 - **K**: [`keep_structures`](#c-screening-ground-and-excited-states) (C) · [`kspacing`](#a-host) (A)
-- **L**: [`level_margin`](#c-screening-ground-and-excited-states) (C) · [`lineshape`](#f-lineshapes) (F) · [`lineshape_amplitude`](#f-lineshapes) (F) · [`lineshape_delta`](#f-lineshapes) (F) · [`lineshape_displacements`](#f-lineshapes) (F) · [`lineshape_gamma`](#f-lineshapes) (F) · [`lineshape_host`](#f-lineshapes) (F) · [`lineshape_length`](#f-lineshapes) (F) · [`lineshape_method`](#f-lineshapes) (F) · [`lineshape_sigma`](#f-lineshapes) (F) · [`lineshape_temperature`](#f-lineshapes) (F) · [`local_fraction`](#c-screening-ground-and-excited-states) (C)
+- **L**: [`level_margin`](#c-screening-ground-and-excited-states) (C) · [`lineshape`](#f-lineshapes) (F) · [`lineshape_amplitude`](#f-lineshapes) (F) · [`lineshape_delta`](#f-lineshapes) (F) · [`lineshape_displacements`](#f-lineshapes) (F) · [`lineshape_gamma`](#f-lineshapes) (F) · [`lineshape_host`](#f-lineshapes) (F) · [`lineshape_length`](#f-lineshapes) (F) · [`lineshape_method`](#f-lineshapes) (F) · [`lineshape_sigma`](#f-lineshapes) (F) · [`lineshape_temperature`](#f-lineshapes) (F) · [`local_enhancement`](#c-screening-ground-and-excited-states) (C) · [`local_fraction`](#c-screening-ground-and-excited-states) (C) · [`local_radius`](#c-screening-ground-and-excited-states) (C) · [`local_rule`](#c-screening-ground-and-excited-states) (C)
 - **M**: [`mace`](#mace) (MACE) · [`mace_device`](#mace) (MACE) · [`mace_fmax`](#mace) (MACE) · [`mace_jobscript`](#mace) (MACE) · [`mace_max_jobs`](#mace) (MACE) · [`mace_model`](#mace) (MACE) · [`mace_pack`](#mace) (MACE) · [`mace_python`](#mace) (MACE) · [`mace_rattle`](#mace) (MACE) · [`mace_steps`](#mace) (MACE) · [`mace_threads`](#mace) (MACE) · [`max_cores`](#runner-settings) (runner) · [`max_jobs`](#runner-settings) (runner) · [`max_nodes`](#runner-settings) (runner) · [`max_restarts`](#runner-settings) (runner) · [`max_walltime`](#runner-settings) (runner) · [`mem_per_core`](#runner-settings) (runner) · [`mem_replicated`](#runner-settings) (runner) · [`mem_safety`](#runner-settings) (runner) · [`model_batch`](#f-lineshapes) (F) · [`model_channels`](#f-lineshapes) (F) · [`model_command`](#f-lineshapes) (F) · [`model_device`](#f-lineshapes) (F) · [`model_epochs`](#f-lineshapes) (F) · [`model_jobscript`](#f-lineshapes) (F) · [`model_max_L`](#f-lineshapes) (F) · [`model_r_max`](#f-lineshapes) (F) · [`model_train_args`](#f-lineshapes) (F) · [`mp_api_key`](#a-host) (A)
 - **N**: [`name`](#general) (general) · [`native_pairs`](#b-candidates-and-the-screening-cell) (B)
 - **O**: [`omp_threads`](#runner-settings) (runner) · [`%block oxidation_states`](#c-screening-ground-and-excited-states) (C)
@@ -1746,6 +1764,9 @@ phase D redoes the survivors properly. The screening settings (`screen_cutoff`, 
 | `excite_spin` | `2` | C9 | The ground-state spin C9 excites (CASTEP's spin, unpaired electrons: 2 is a triplet), or `any`. |
 | `spin_tol` | `0.3` | C9 | How far the final spin may be from `excite_spin`. |
 | `local_fraction` | `0.2` | C7, C9, D2 | A band is localised on the defect when its participation number is at most this share of the cell's atoms. |
+| `local_rule` | `participation` | C3, C7, C9, D2 | How a band counts as on the defect: `participation`, by its participation number alone (`carrier_fraction` in C3, `local_fraction` elsewhere); `either`, that or a local enhancement of at least `local_enhancement`; `enhancement`, that alone. C3's and C9's tables give the enhancement beside P whatever the rule. |
+| `local_radius` | 1.5 host nearest-neighbour distances | C3, C7, C9, D2 | The defect's region for the local enhancement: the atoms within this (Å) of any of its components' sites, a vacant site included. |
+| `local_enhancement` | `3` | C3, C7, C9, D2 | With `local_rule : either` or `enhancement`, the local enhancement a band needs to count as on the defect: its share of its weight in the region over the region's share of the cell's atoms (1 if spread evenly). Its maximum is 1 over that share, so it grows with the cell: set it for your screening and electronic cells, from C3's and C9's tables. |
 | `excite_reach` | `1.0 eV` | C7, C9, D2 | How far inside a band a localised level still counts as a defect level (a resonance). |
 | `excite_min` | `0.4 eV` | C9, D2 | The smallest ZPL (or vertical energy) that passes. |
 | `excite_window` | — | C9, D2 | `lowest highest` in eV: the ZPL (or the vertical energy, with `excite_relax : false`) must lie inside. Without it, any converged excited state of at least `excite_min` passes. |
@@ -2740,7 +2761,19 @@ beyond the ladder gets n432 added); and C7 and C8 on hand-written `.bands` and `
 (a flat state run once, a spreading one again in the next folding size, a level crossing a host
 band, a failed run that doesn't push the cell, the largest size with a warning, `electronic_cell`).
 
-Not tested: real CASTEP output for C7 (its k-point single points, see 22 below), real Cirrus jobs (see 10 below), `phases_from : doped` (no Materials Project access
+Then the local enhancement (3 December 2026): each band's share of its weight on the atoms
+around the defect over those atoms' share of the cell, beside the participation number in C3's
+band-state test, C7, C9 and D2, counting only with `local_rule : either` or `enhancement`.
+Tested without CASTEP only, on a 215-atom CaO cell with Sb<sub>Ca</sub> + V<sub>O</sub> and
+hand-written `.pdos_weights` (CASTEP's record layout, two orbitals an atom, in shuffled order) and
+`.bands`: the weights land on the right atoms; a band spread evenly scores 1 and one wholly on the
+27-atom region 8.0; a resonance mixed 50:50 with the host fails P (78 atoms, against 43) and
+passes the enhancement (4.5); shared by four bands it scores 2.7 there and 5.5 in a 512-atom
+cell; a band on 40 atoms away from the defect passes P and scores 0; `participation` gives
+exactly the levels it gave before; C3's band-state test keeps or drops each by the rule.
+
+Not tested: real CASTEP `.pdos_weights` for the local enhancement (see 23 below), real CASTEP
+output for C7 (its k-point single points, see 22 below), real Cirrus jobs (see 10 below), `phases_from : doped` (no Materials Project access
 here), C3's cut on real energies (see 15 below), C4's search with the real MACE (see 8 below), real
 `mace_run_train` trainings with the charge embedding (F2: the command was checked, not run), real
 CASTEP ΔSCF (C9, D2, F1) and `.pdos_weights` files (C2 with `screen_levelless`, C3, C9; their layout
@@ -2902,3 +2935,12 @@ On the first real runs, check:
    that "crosses a host band" at some k-points is usually one near a band edge; one that spreads
    in every size of the ladder sets the electronic cell at the largest (C7 warns, and a longer
    `scan_lengths` gives it bigger sizes). C8's line then gives the cell and why.
+23. **The local enhancement** (`local_rule`): with the default, C3's band-state table and C9's
+   table give it beside P, from runs you already have (C3's single points keep their
+   `.pdos_weights`). First check that the weights land on the right atoms on a real file: a level
+   you know is on the defect (Sb<sub>Ca</sub> + V<sub>O</sub> in −1, say) should score near the
+   maximum (1 over the region's share of the cell's atoms), and host-like bands near 1. If known
+   defect levels score near 1, CASTEP's species numbering differs from the one assumed (by
+   increasing atomic number). Then look at where P and the enhancement disagree (a band state P
+   leaves out that scores 3 or more, a level P keeps that scores near 1) on defects you know,
+   before setting `local_rule : either` and a `local_enhancement` for your cells.
