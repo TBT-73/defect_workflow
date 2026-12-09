@@ -1180,6 +1180,12 @@ Folding can make the screening cell bigger than `screen_coverage` alone would. B
 it did, its table of sizes has a `folds` column, and the band-edge table gives how many of each
 edge's valleys the cell folds, such as `3 of 3`.
 
+B3's part of `summary.txt` also describes the screening cell itself. It gives the supercell matrix
+P, the three lattice vectors in Å with their lengths, the angles between them, and the cell's
+volume. It then lists every band-edge k-point twice: in fractional coordinates of the primitive
+reciprocal lattice, and in those of the screening cell's reciprocal lattice, which are P times the
+first. A k-point folds onto Γ when the second set is all whole numbers.
+
 B3 does not estimate how far a defect's states reach their periodic images in this cell. C7
 measures that on the survivors, and chooses the electronic cell from what it finds.
 

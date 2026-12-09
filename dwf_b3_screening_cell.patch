@@ -1,0 +1,115 @@
+--- a/dwf.py
++++ b/dwf.py
+@@ -8386,7 +8386,8 @@
+ # as wide as needed (numbers to the right, text to the left). Floats are shown with 4 decimals,
+ # None as blank.
+ #   Called by: coverage_table(), drelax_ranking(), ladder_table(), levelless_table(),
+-#              limits_table(), problem_table(), step_ccd(), step_choose(), step_converge(),
++#              limits_table(), problem_table(), screening_cell_table(), step_ccd(),
++#              step_choose(), step_converge(),
+ #              step_corrections(), step_distort(), step_electronic(), step_excite(), step_filter(),
+ #              step_formation(), step_generate(), step_interest(), step_limits(), step_lineshape(),
+ #              step_phases(), step_prerelax(), step_rank(), step_ref_phases(), step_relaxations(),
+@@ -10130,7 +10131,7 @@
+ # Whether a k-point of the primitive cell (fractional) folds onto Gamma of the supercell P x
+ # (primitive cell): its coordinates in the supercell's reciprocal lattice, k P^T, are whole
+ # numbers.
+-#   Called by: edge_folding()
++#   Called by: edge_folding(), screening_cell_table()
+ def folds_to_gamma(k, P):
+     f = np.asarray(k, float) @ np.asarray(P, float).T
+     return bool(np.allclose(f, np.rint(f), atol=1e-4))
+@@ -10303,6 +10304,7 @@
+     rows = [[e.upper(), " ".join(f"{x:.3f}" for x in masses[e]["k"][0]), masses[e]["energy"],
+              masses[e]["mass"], f"{fold[e][0]} of {fold[e][1]}"] for e in ("vbm", "cbm")]
+     table = (ladder_table(ladder, f"The screening cell: {cell['tag']} ({why})", cell["tag"])
++             + "\n" + screening_cell_table(prim, cell, masses)
+              + "\n" + format_table(["edge", "k (fractional)", "E/eV", "m*/m_e",
+                                     "k-points at Gamma"], rows,
+                                    "Band edges (A2.2), their effective masses and how many of "
+@@ -10453,6 +10455,55 @@
+             for e in ("vbm", "cbm")}
+ 
+ 
++# B3's table of the screening cell itself, for summary.txt. The first part gives its supercell
++# matrix P, whose rows write each lattice vector A1, A2, A3 of the screening cell as whole numbers
++# of the primitive vectors a1, a2, a3, then the same vectors in Cartesian coordinates, their
++# lengths, the angles between them and the cell's volume. The second part lists every band-edge
++# k-point (each edge's star, from band_masses) twice: in fractional coordinates of the primitive
++# reciprocal lattice, and in fractional coordinates of the screening cell's reciprocal lattice. The
++# second set is P times the first. A k-point folds onto Gamma of the screening cell when all three
++# of its second set are whole numbers (folds_to_gamma).
++#   Called by: step_choose()
++#   Calls:     folds_to_gamma(), format_table()
++def screening_cell_table(prim, cell, masses):
++    P = np.array(cell["matrix"], int)
++    S = P @ np.asarray(prim.cell, float)
++    lengths = np.linalg.norm(S, axis=1)
++    ncells = int(round(abs(np.linalg.det(P))))
++
++    # The angle in degrees between two lattice vectors.
++    def angle(u, v):
++        c = u @ v / (np.linalg.norm(u) * np.linalg.norm(v))
++        return float(np.degrees(np.arccos(np.clip(c, -1.0, 1.0))))
++
++    # Three fractional coordinates as text, with -0.000 shown as 0.000.
++    def frac(v):
++        return " ".join(f"{(x if abs(x) > 5e-4 else 0.0):.3f}" for x in v)
++
++    vectors = format_table(
++        ["vector", "P: a1", "a2", "a3", "x/A", "y/A", "z/A", "length/A"],
++        [[f"A{i + 1}", *(int(n) for n in P[i]), *(f"{x:.4f}" for x in S[i]),
++          f"{lengths[i]:.4f}"] for i in range(3)],
++        f"The screening cell {cell['tag']}: {cell['natoms']} atoms ({ncells} primitive cells), "
++        f"images {cell['L']:.2f} A apart, volume {abs(np.linalg.det(S)):.2f} A^3. Each of its "
++        "lattice vectors A1, A2, A3 is a whole-number combination of the primitive vectors a1, "
++        "a2, a3, with the numbers in the columns under P")
++    shape = (f"Angles between the lattice vectors: A2 and A3 {angle(S[1], S[2]):.2f}, A1 and A3 "
++             f"{angle(S[0], S[2]):.2f}, A1 and A2 {angle(S[0], S[1]):.2f} degrees\n")
++    rows = []
++    for e in ("vbm", "cbm"):
++        for k in masses[e]["k"]:
++            rows.append([e.upper(), frac(k), frac(np.asarray(k, float) @ P.T),
++                         "yes" if folds_to_gamma(k, P) else "no"])
++    kpts = format_table(
++        ["edge", "k in a1* a2* a3*", "k in A1* A2* A3*", "folds onto Gamma"], rows,
++        "Every band-edge k-point, in fractional coordinates of the primitive reciprocal lattice "
++        "(a1* a2* a3*) and of the screening cell's reciprocal lattice (A1* A2* A3*). The second "
++        "set is P times the first. A k-point folds onto Gamma of the screening cell when its "
++        "second set is all whole numbers")
++    return vectors + shape + "\n" + kpts
++
++
+ # ==========================================================================================
+ # PHASE C: SCREENING, GROUND AND EXCITED STATES (flowchart C1-C10)
+ # ==========================================================================================
+@@ -14672,11 +14723,12 @@
+                "configuration_margin", "mace", "scan_unconverged",
+                "screen_coverage", "hull_margin"),          # (hull_margin: only in the table)
+          needs=("scan", "relax", "bands", "generate"),
+-         version=4),                         # 1: configuration_margin's cut first;
++         version=5),                         # 1: configuration_margin's cut first;
+                                              # 2: the unconverged dropped (scan_unconverged);
+                                              # 3: the cell by screen_coverage, and its table;
+                                              # 4: every band-edge k-point folded onto Gamma, and
+-                                             # no floor from the band masses
++                                             # no floor from the band masses; 5: the screening
++                                             # cell's vectors and k-points in its table
+     # C: screening, ground and excited states
+     Step("prerelax", "C1", "build the candidates and pre-relax them with MACE", step_prerelax,
+          keys=("mace", "mace_model", "mace_fmax", "mace_steps", "mace_rattle",
+--- a/README.md
++++ b/README.md
+@@ -1180,6 +1180,12 @@
+ it did, its table of sizes has a `folds` column, and the band-edge table gives how many of each
+ edge's valleys the cell folds, such as `3 of 3`.
+ 
++B3's part of `summary.txt` also describes the screening cell itself. It gives the supercell matrix
++P, the three lattice vectors in Å with their lengths, the angles between them, and the cell's
++volume. It then lists every band-edge k-point twice: in fractional coordinates of the primitive
++reciprocal lattice, and in those of the screening cell's reciprocal lattice, which are P times the
++first. A k-point folds onto Γ when the second set is all whole numbers.
++
+ B3 does not estimate how far a defect's states reach their periodic images in this cell. C7
+ measures that on the survivors, and chooses the electronic cell from what it finds.
+ 
