@@ -5273,6 +5273,10 @@ SCAN_CONFIRM = 3
 # structure to take its place (B2's re-seeding, C1): more than two relaxations into one minimum
 # differ by
 SEED_DEEPER = 0.005
+# B3: candidates of one composition whose MACE energies (B2's, in the size they are compared in)
+# are within this (eV) of each other are compared structure by structure (scan_duplicates): the
+# same structure relaxes to the same energy, so a bigger gap means different structures
+SAME_STRUCTURE_E = 0.02
 # C2: a Gamma-point gap of the screening cell this much above A2.2's means band edges that don't
 # fold onto Gamma (eV)
 FOLD_GAP_TOL = 0.05
@@ -7019,7 +7023,7 @@ def atoms_to_dict(atoms):
 
 
 # The reverse of atoms_to_dict.
-#   Called by: mace_cached(), mace_worker(), phonon_worker()
+#   Called by: mace_cached(), mace_worker(), phonon_worker(), scan_structure()
 def atoms_from_dict(d):
     a = Atoms(d["symbols"], scaled_positions=d["frac"], cell=d["cell"], pbc=True)
     a.set_initial_magnetic_moments(d.get("magmoms") or [0.0] * len(a))
@@ -7272,9 +7276,9 @@ def build_defect(prim, P, comps, label="defect"):
 
 
 # The pristine supercell P x (primitive cell), without the site labels build_supercell adds.
-#   Called by: run_screen_jobs(), step_distort(), step_excite(), step_filter(), step_lineshape(),
-#              step_relaxations(), step_screen(), step_spread(), step_validate(), step_zpl(),
-#              validate_gamma()
+#   Called by: run_screen_jobs(), scan_duplicates(), step_distort(), step_excite(), step_filter(),
+#              step_lineshape(), step_relaxations(), step_screen(), step_spread(),
+#              step_validate(), step_zpl(), validate_gamma()
 #   Calls:     build_supercell()
 def host_supercell(prim, P):
     atoms = build_supercell(prim, P)
@@ -7853,7 +7857,7 @@ def mace_key(p, atoms, model=None, head=None, charge=None, fmax=None, steps=None
 
 # The cache file of a candidate's MACE relaxation in one supercell (tag: the size's tag, e.g.
 # n144). B2 and C1 share them, so C1 reuses the scan's relaxations in the screening cell.
-#   Called by: step_prerelax(), step_scan()
+#   Called by: scan_structure(), step_prerelax(), step_scan()
 def mace_cache(p, cid, tag):
     return p.phase_dir("B") / "mace" / f"{cid}_{tag}.json"
 
@@ -7861,7 +7865,7 @@ def mace_cache(p, cid, tag):
 # The cache file of a candidate's re-seeded MACE relaxation in one supercell: from the deepest
 # minimum B2 found for it in another size, carried into this one (step_scan's second pass; C1's
 # in the screening cell, the same file when that is a size of the ladder).
-#   Called by: step_prerelax(), step_scan()
+#   Called by: scan_structure(), step_prerelax(), step_scan()
 def mace_seed_cache(p, cid, tag):
     return p.phase_dir("B") / "mace" / f"{cid}_{tag}_seeded.json"
 
@@ -10175,6 +10179,99 @@ def configuration_cut(p, cands, conv, ladder):
     return cut, compared
 
 
+# The structure B2's MACE relaxation of a candidate ended in, in one size (size: that size's entry
+# in B2's results for the candidate), read from its cache file: the re-seeded relaxation's file
+# when B2 kept that one (seeded), else the one from the ideal structure. None if the file is gone,
+# or holds a relaxation whose energy isn't the one B2 recorded (one made with other settings).
+#   Called by: scan_duplicates()
+#   Calls:     atoms_from_dict(), mace_cache(), mace_seed_cache()
+def scan_structure(p, cid, size):
+    path = (mace_seed_cache if size.get("seeded") else mace_cache)(p, cid, size["tag"])
+    try:
+        saved = json.loads(Path(path).read_text())
+    except (OSError, ValueError):
+        return None
+    if "atoms" not in saved or abs(saved["e1"] - size["E"]) > 1e-3:
+        return None
+    return atoms_from_dict(saved["atoms"])
+
+
+# B3's duplicates: candidates that B2's MACE relaxations turned into the same structure as another
+# candidate of their composition, or, for a native pair that adds and removes no atoms (a Frenkel
+# or antisite pair), back into the perfect crystal. Relaxations from different starting
+# arrangements often end in the same minimum: an interstitial falls into a nearby vacancy and the
+# pair becomes a plain substitution, or a host atom on the wrong sublattice leaves its site. Phase
+# C would then screen the same structure several times under different names. The candidates still
+# in (keep: B2's results of those configuration_margin's cut and the unconverged drop left) are
+# compared within their composition group, and only with those that have the same charge states
+# (a line of %block defects can give its own). As in configuration_cut, a group is compared in the
+# biggest size of the ladder B2 relaxed all of it in, from B2's relaxed structures there
+# (scan_structure). A native pair that adds and removes no atoms is first compared with the
+# perfect cell of that size (host_supercell). The rest are sorted by B2's MACE energy, and those
+# within SAME_STRUCTURE_E of each other are compared with same_structures (pymatgen's
+# StructureMatcher with tight tolerances, which tries the rotations that map that cell onto
+# itself). In each set of matching structures, the candidate that comes first in B1's order is
+# kept, which is usually the simplest label (a plain substitution before a pair), and the others
+# are its duplicates. Returns ({duplicate id: {'of', 'size', 'why'}}, {recombined id: {'size',
+# 'why'}}, how many structures couldn't be read); all empty without MACE.
+#   Called by: step_choose()
+#   Calls:     host_supercell(), same_structures(), scan_structure()
+def scan_duplicates(p, cands, keep, ladder, prim):
+    dup, healed, missing = {}, {}, 0
+    if not p.s.mace or not keep:
+        return dup, healed, missing
+    order = {c["tag"]: k for k, c in enumerate(ladder)}
+    by_tag = {c["tag"]: c for c in ladder}
+    rank = {cid: k for k, cid in enumerate(cands)}
+    groups = {}
+    for cid in keep:
+        key = (cands[cid]["group"], tuple(cands[cid].get("charges") or ()))
+        groups.setdefault(key, []).append(cid)
+    for key, ids in sorted(groups.items()):
+        sizes = {cid: {s["tag"]: s for s in keep[cid]["sizes"] if s.get("E") is not None}
+                 for cid in ids}
+        common = set.intersection(*(set(x) for x in sizes.values()))
+        if not common:
+            continue
+        tag = max(common, key=lambda t: order[t])
+        atoms = {}
+        for cid in ids:
+            a = scan_structure(p, cid, sizes[cid][tag])
+            if a is None:
+                missing += 1
+            else:
+                atoms[cid] = a
+        if not cands[ids[0]].get("delta"):        # adds and removes no atoms: recombined?
+            got = [cid for cid in ids if cid in atoms]
+            host = host_supercell(prim, np.array(by_tag[tag]["matrix"]))
+            for grp in same_structures([host] + [atoms[cid] for cid in got]):
+                if grp[0] == 0:
+                    for i in grp[1:]:
+                        healed[got[i - 1]] = {
+                            "size": tag, "why": f"relaxed back into the perfect crystal in {tag} "
+                                                "(B3): no defect is left"}
+        ids = sorted((cid for cid in ids if cid in atoms and cid not in healed),
+                     key=lambda c: sizes[c][tag]["E"])
+        windows = []
+        for cid in ids:
+            if windows and (sizes[cid][tag]["E"] - sizes[windows[-1][-1]][tag]["E"]
+                            < SAME_STRUCTURE_E):
+                windows[-1].append(cid)
+            else:
+                windows.append([cid])
+        for w in windows:
+            if len(w) < 2:
+                continue
+            for match in same_structures([atoms[cid] for cid in w]):
+                members = sorted((w[i] for i in match), key=rank.get)
+                for cid in members[1:]:
+                    dup[cid] = {"of": members[0], "size": tag,
+                                "why": f"the same structure as {members[0]} "
+                                       f"{cands[members[0]]['name']} after B2's MACE relaxation "
+                                       f"in {tag} (B3)"}
+    return dup, healed, missing
+
+
 # B3: the screening cell, which every candidate in C1-C6 is built in.
 # First configuration_margin's cut (configuration_cut, on B2's MACE energies): the cell is sized
 # for the candidates that survive it, and C1 leaves the others out. Then supercell if given (n x
@@ -10197,10 +10294,13 @@ def configuration_cut(p, cands, conv, ladder):
 # k-point gets a warning.) Also says how many surviving pairs are too far apart for the cell
 # (fits), which C1 leaves out. How far the defects' states overlap their periodic images is
 # measured on the survivors (C7), and sizes the electronic cell (C8).
+# Before the cell is sized, the candidates that B2's relaxations turned into the same structure
+# as another of their composition, and the native pairs that relaxed back into the perfect
+# crystal, are left out too (scan_duplicates): phase C would screen the same structure twice.
 #   Called by: main() (step B3)
 #   Calls:     Project.host(), add_cell(), band_masses(), cell_record(), configuration_cut(),
 #              coverage_table(), edge_folding(), fits(), format_table(), ladder_table(),
-#              read_bands(), size_matrix()
+#              read_bands(), scan_duplicates(), screening_cell_table(), size_matrix()
 def step_choose(p):
     prim = p.host()
     scan = p.out("scan")
@@ -10234,6 +10334,11 @@ def step_choose(p):
             die("B3: no candidate is left once configuration_margin's cut and the candidates "
                 "B2's size scan didn't converge (scan_unconverged : drop) are out: see B2's table "
                 "in B_candidates/summary.txt, or set scan_unconverged : largest")
+    dups, healed, missing = scan_duplicates(p, cands, keep, ladder, prim)
+    keep = {cid: r for cid, r in keep.items() if cid not in dups and cid not in healed}
+    if missing:
+        log(f"note: B3: {missing} of B2's relaxed structures couldn't be read from "
+            "B_candidates/mace/, so those candidates weren't checked for duplicates")
     without = None                           # (the cell without the cut, what would have set it)
     if p.s.supercell:
         kind, value = p.s.supercell
@@ -10352,8 +10457,28 @@ def step_choose(p):
                               [[cid, cands[cid]["name"], cands[cid]["group"], why]
                                for cid, why in sorted(dropped.items())],
                               "Candidates dropped (scan_unconverged : drop)")
+    if dups or healed:
+        rank = {cid: k for k, cid in enumerate(cands)}
+        table += (f"\nDuplicates: {len(dups)} candidate{'s' if len(dups) != 1 else ''} relaxed (B2's "
+                  "MACE relaxation, in the biggest size B2 relaxed its composition in) into the "
+                  "same structure as another of its composition"
+                  + (f", and {len(healed)} native pair{'s' if len(healed) != 1 else ''} back into "
+                     "the perfect crystal" if healed else "")
+                  + "; C1 leaves them out, and the screening cell is sized for the rest\n")
+        if dups:
+            table += format_table(
+                ["id", "defect", "the same structure as", "compared in"],
+                [[cid, cands[cid]["name"], f"{x['of']} {cands[x['of']]['name']}", x["size"]]
+                 for cid, x in sorted(dups.items(), key=lambda kv: rank[kv[0]])],
+                "Candidates left out as duplicates (kept in their place: the one named)")
+        if healed:
+            table += format_table(
+                ["id", "defect", "compared in"],
+                [[cid, cands[cid]["name"], x["size"]]
+                 for cid, x in sorted(healed.items(), key=lambda kv: rank[kv[0]])],
+                "Native pairs that relaxed back into the perfect crystal")
     far = sorted(cid for cid in cands if cid not in (cut or {}) and cid not in dropped
-                 and not fits(cands[cid], cell["L"]))
+                 and cid not in dups and cid not in healed and not fits(cands[cid], cell["L"]))
     if far:
         table += (f"\n{len(far)} pair{'s have their' if len(far) > 1 else ' has its'} components "
                   f"more than half this cell's image distance ({cell['L']:.2f} A) apart, so C1 "
@@ -10364,13 +10489,17 @@ def step_choose(p):
     return {"matrix": cell["matrix"], "natoms": cell["natoms"], "L_min": cell["L"],
             "tag": cell["tag"], "ladder": ladder, "index": idx, "floor": floor,
             "set_by": set_by, "masses": masses, "fold": fold, "cut": cut,
-            "cut_sizes": compared, "dropped": dropped, "far_pairs": far, "above": above,
+            "cut_sizes": compared, "dropped": dropped, "duplicates": dups, "healed": healed,
+            "far_pairs": far, "above": above,
             "_table": table,
             "_note": f"{cell['tag']}: {cell['natoms']} atoms, images {cell['L']:.2f} A apart "
                      f"({why})" + (f"; {len(cut)} arrangement{'s' if len(cut) > 1 else ''} cut "
                                    "by configuration_margin" if cut else "")
                      + (f"; {len(dropped)} dropped, not converged in B2 (scan_unconverged)"
                         if dropped else "")
+                     + (f"; {len(dups)} left out as duplicates" if dups else "")
+                     + (f"; {len(healed)} native pairs relaxed back into the perfect crystal"
+                        if healed else "")
                      + (f"; {len(above)} screened in it although converged only in a bigger "
                         "size (listed in summary.txt)" if above else "")}
 
@@ -10613,8 +10742,9 @@ def problem_table(runs):
 # that size, as B2 relaxed it here only from the ideal structure, which may have fallen into a
 # shallower minimum than the one it reached in the bigger cell. A pair
 # too far apart for this cell (fits) is left out, and so are an arrangement configuration_margin
-# cut in B3 (configuration_cut, on B2's MACE energies) and a candidate B3 dropped as not converged
-# in B2 (scan_unconverged : drop). Only when B3 had
+# cut in B3 (configuration_cut, on B2's MACE energies), a candidate B3 dropped as not converged
+# in B2 (scan_unconverged : drop), and one B3 found to have relaxed into the same structure as
+# another, or back into the perfect crystal (scan_duplicates). Only when B3 had
 # nothing to cut with (no scan) does C1 make that cut itself: arrangements whose configurational
 # energy (MACE energy above the lowest arrangement of the same composition) here is more than
 # configuration_margin are dropped.
@@ -10631,6 +10761,7 @@ def step_prerelax(p):
     choose = p.out("choose")
     L, tag, cut = choose["L_min"], choose["tag"], choose.get("cut")
     dropped = choose.get("dropped") or {}
+    same = {**(choose.get("duplicates") or {}), **(choose.get("healed") or {})}
     built, skipped, energies, defects = {}, {}, {}, {}
     for cid, c in cands.items():
         if cut and cid in cut:
@@ -10638,6 +10769,9 @@ def step_prerelax(p):
             continue
         if cid in dropped:
             skipped[cid] = f"{dropped[cid]} (B3, scan_unconverged : drop)"
+            continue
+        if cid in same:
+            skipped[cid] = same[cid]["why"]
             continue
         if not fits(c, L):
             skipped[cid] = f"components {c['separation']:.2f} A apart, too far for this cell"
@@ -11931,7 +12065,8 @@ def step_drelax(p):
 # atom (all come from the same cell with the same atom order). The tolerances are tight (stol 0.05,
 # i.e. about 0.1 A for a typical oxide): defect ground states can differ by a few tenths of an
 # Angstrom around the defect, which pymatgen's defaults would merge.
-#   Called by: distinct_states(), drelax_ranking(), duplicates(), mace_minima(), step_rank()
+#   Called by: distinct_states(), drelax_ranking(), duplicates(), mace_minima(),
+#              scan_duplicates(), step_rank()
 #   Calls:     displacements()
 def same_structures(atoms_list):
     try:
@@ -14723,12 +14858,13 @@ STEPS = [
                "configuration_margin", "mace", "scan_unconverged",
                "screen_coverage", "hull_margin"),          # (hull_margin: only in the table)
          needs=("scan", "relax", "bands", "generate"),
-         version=5),                         # 1: configuration_margin's cut first;
+         version=6),                         # 1: configuration_margin's cut first;
                                              # 2: the unconverged dropped (scan_unconverged);
                                              # 3: the cell by screen_coverage, and its table;
                                              # 4: every band-edge k-point folded onto Gamma, and
                                              # no floor from the band masses; 5: the screening
-                                             # cell's vectors and k-points in its table
+                                             # cell's vectors and k-points in its table; 6: the
+                                             # duplicates after B2's relaxations left out
     # C: screening, ground and excited states
     Step("prerelax", "C1", "build the candidates and pre-relax them with MACE", step_prerelax,
          keys=("mace", "mace_model", "mace_fmax", "mace_steps", "mace_rattle",

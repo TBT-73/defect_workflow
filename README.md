@@ -70,7 +70,7 @@ Each phase is made of steps. Every step has a label, such as `C3`, and a short n
 | A3.2 | `ref_limits` | Works out the chemical-potential limits from those energies, for the screening. |
 | B1 | `generate` | Builds the list of candidate defects. |
 | B2 | `scan` | Relaxes every candidate with MACE in a ladder of supercell sizes, and finds the size each one needs. |
-| B3 | `choose` | Removes high-energy arrangements and chooses the screening cell. |
+| B3 | `choose` | Removes high-energy arrangements and duplicates, and chooses the screening cell. |
 | C1 | `prerelax` | Builds every candidate in the screening cell and pre-relaxes it with MACE. |
 | C2 | `screen` | Runs one cheap CASTEP relaxation for each candidate and charge state. |
 | C3 | `filter` | Keeps the candidates that are low in formation energy and have the properties you ask for. |
@@ -1009,7 +1009,7 @@ supercell sizes, and uses those relaxations to choose the supercell that phase C
 |---|---|---|---|
 | B1 | `generate` | Builds the candidate defects, from your list or by generating them. | the candidates |
 | B2 | `scan` | Builds the ladder of supercell sizes and relaxes every candidate with MACE in every size. | the size at which each candidate's relaxation has converged |
-| B3 | `choose` | Removes high-energy arrangements and chooses the screening cell. | the screening cell |
+| B3 | `choose` | Removes high-energy arrangements and duplicates, and chooses the screening cell. | the screening cell |
 
 #### B1: the candidate defects
 
@@ -1147,7 +1147,7 @@ or `scan : false`, B2 only builds the ladder, and B3 uses `screen_min_image` or 
 
 Phase C builds every candidate in one supercell, the *screening cell*, so that the energies of
 arrangements in the same composition group can be compared directly. B3 chooses that cell in two
-stages.
+stages: first it removes the candidates phase C needn't screen, and then it chooses the size.
 
 **First, it removes high-energy arrangements.** With `configuration_margin` set, B3 removes the
 arrangements whose MACE energy is more than the margin above the lowest arrangement of their
@@ -1157,6 +1157,28 @@ arrangements out. The cell is then sized for the rest, so an arrangement that st
 but is removed anyway cannot make every C2 run pay for a bigger cell. `summary.txt` lists the
 removed arrangements and, when the removal made the cell smaller, the cell it would otherwise have
 been.
+
+**It also removes duplicates.** Relaxations from different starting arrangements often end in the
+same minimum. An interstitial can fall into a nearby vacancy, so that the pair becomes a plain
+substitution, and a host atom on the wrong sublattice usually leaves its site. Without a check,
+phase C would screen the same structure several times under different names. So, with MACE, B3
+compares the candidates still in within each composition group, in the same size as
+`configuration_margin` uses, using the structures B2's relaxations ended in there. It compares only
+candidates whose MACE energies there lie within 0.02 eV of each other, and it uses the same
+structure matching as C3: pymatgen's StructureMatcher with tight tolerances, which tries the
+rotations that map that cell onto itself. When several candidates have the same structure, B3 keeps
+the one that comes first in B1's order, which is usually the simplest label, and leaves the others
+out. Candidates with different charge states of their own (`q=` in `%block defects`) are never
+treated as duplicates of each other.
+
+B3 also removes a native pair that adds and removes no atoms, such as a Frenkel pair or an antisite
+pair, if its relaxed structure is the perfect crystal. Its two components have recombined, and no
+defect is left.
+
+`summary.txt` lists both, naming for each duplicate the candidate kept in its place. C1 leaves them
+out, and the screening cell is sized for the rest. In the CaO screen, an estimate from C2's input
+structures found about 300 of the 2,093 candidates the cut kept relaxing into the same structure as
+another candidate, and all 7 native pairs it kept relaxing back into the perfect crystal.
 
 **Then it chooses the size.** The screening cell is the smallest size of the ladder that meets two
 conditions.
@@ -1265,7 +1287,7 @@ relaxations run like B2's and C1's, with `%block runner_distort` for settings of
 
 C1 builds each candidate in the screening cell. A pair whose components are more than half the
 cell's image distance apart does not fit, and is left out. So are the arrangements that B3 removed
-and the candidates it dropped as never converged.
+and the candidates it dropped as never converged, or found to be duplicates.
 
 With `mace : true`, each candidate is relaxed with MACE, in the same way as in B2. If the screening
 cell is one of B2's sizes, B2 has already made this relaxation, and C1 reads it from
@@ -2854,40 +2876,48 @@ The checks below follow the order of a run. Each says what to look at and what w
     an odd multiple of the FCC primitive cell does not fold onto Γ. A cubic `transform`'s cells always
     fold it.
 
+12. **Duplicates (B3).** B3's log and table in `B_candidates/summary.txt` say how many candidates
+    relaxed into the same structure as another, and how many native pairs relaxed back into the
+    perfect crystal, naming for each duplicate the candidate kept in its place. Look at a few
+    pairs, from B2's relaxations in `B_candidates/mace/`, to confirm that they really are the same
+    structure. A note in the log says if some of B2's relaxed structures couldn't be read; those
+    candidates weren't checked. Without pymatgen, B3 can only find duplicates whose atoms line up
+    one for one, so it will find few.
+
 **Phase C**
 
-12. **The `.bands` reader (C2).** For a spin-polarised run, the number of electrons in each spin
+13. **The `.bands` reader (C2).** For a spin-polarised run, the number of electrons in each spin
     channel is taken from the file's header when CASTEP gives one number per channel, and otherwise
     from the Fermi energy. Compare the gap levels of one run (`screen` in `C_screen/results.json`) with
     its `.bands` file. The band carriers use the total electron count, so they don't depend on this.
     Check one run that C3 lists as in a band against its `.castep` file: its Fermi energy should be at
     the host's band edge, and its spin spread thinly over many atoms.
 
-13. **The starting spin (C2).** Each run starts from a triplet, or a doublet for an odd electron
+14. **The starting spin (C2).** Each run starts from a triplet, or a doublet for an odd electron
     count, with `SPIN=` on the dopant. With `fix_occupancy : false` (smearing), CASTEP holds the spin
     only for its first `spin_fix` SCF cycles (10 by default) and then lets it relax, so a defect whose
     ground state is a singlet can still end there. With `fix_occupancy : true`, the spin is never
     freed, so every state with an even number of electrons would stay a triplet.
 
-14. **Gap levels (C2 to C9).** The screening compares the defect levels with the host's band edges at
+15. **Gap levels (C2 to C9).** The screening compares the defect levels with the host's band edges at
     the same settings, without potential alignment. That is fine for sorting candidates, but not for
     production levels, which come from E3.
 
-15. **The level-less check** (`screen_levelless : neutral`). C2's log and table give how many
+16. **The level-less check** (`screen_levelless : neutral`). C2's log and table give how many
     candidates were level-less. On the first single points (`C_screen/jobs/levelless`), check that
     `edge_states.json` has a participation number `P` for each. A missing one means the
     `.pdos_weights` file wasn't read, and that candidate got all its charge states. Look at a few
     level-less candidates you know: an isovalent substitution such as Sr_Ca should be one, and an
     NV-like X_Ca + V_O should not.
 
-16. **C3's band-state test** (`distort_charges : relevant`). Run `--until C3` first. In
+17. **C3's band-state test** (`distort_charges : relevant`). Run `--until C3` first. In
     `C_screen/jobs/filter/` (for CaO:Sb, `d001_qm1_bw` is the single point of d001's −1 state), check
     that each single point wrote a `.pdos_weights` file. C3's table of band states should give the
     carriers a spread that makes sense: a few atoms to a few tens for a carrier on the defect, and a
     good part of the cell for a free one. If every carrier looks spread out, or none does, the file was
-    read wrongly (see check 21).
+    read wrongly (see check 22).
 
-17. **The local enhancement** (`local_rule`). With the default rule, C3's band-state table and C9's
+18. **The local enhancement** (`local_rule`). With the default rule, C3's band-state table and C9's
     table give the enhancement beside the participation number, from runs you already have. First
     check that the weights land on the right atoms in a real file: a level you know is on the defect
     (Sb_Ca + V_O in its −1 state, say) should score near the largest possible value (1 over the
@@ -2897,13 +2927,13 @@ The checks below follow the order of a run. Each says what to look at and what w
     number leaves out that scores 3 or more, or a level it keeps that scores near 1), before setting
     `local_rule : either` and a `local_enhancement` for your cells.
 
-18. **C3's cut across a dopant's sites** (with competing phases). In C3's table, look at the
+19. **C3's cut across a dopant's sites** (with competing phases). In C3's table, look at the
     `above site` and `least E_f` columns for defects you know, such as Sb_Ca + V_O in CaO:Sb. The
     screening settings can put formation energies some tenths of an eV off. Once phase E has run,
     compare A3.2's chemical potentials with E1.2's, and a survivor's least formation energy with E3's.
     If a defect you expect is dropped, raise `site_margin`; C3 runs again and reuses its jobs.
 
-19. **C4 and C5 in the screening cell.** Stop after C3 (`--until C3`) to count the survivors first.
+20. **C4 and C5 in the screening cell.** Stop after C3 (`--until C3`) to count the survivors first.
     Then stop after C4 (`--until C4`). Its table in `C_screen/summary.txt` lists each defect's lowest
     MACE minima, with how many relaxations ended in each and from which charge states and distortions,
     so you can look at the structures C5 will start from (`C_screen/structures/distortions/`) before
@@ -2913,7 +2943,7 @@ The checks below follow the order of a run. Each says what to look at and what w
     state, which runs ended in the same structure, and which failed (and how low they got first).
     `C_screen/results.json` shows which charge states still leave an electron or hole in a band.
 
-20. **C7's spread.** Run `--until C7` and read its table in `C_screen/summary.txt`. In the first
+21. **C7's spread.** Run `--until C7` and read its table in `C_screen/summary.txt`. In the first
     size's folder (`C_screen/jobs/spread/<size>/`), check in a `.castep` file that CASTEP used the
     2×2×2 grid without Γ (no `0 0 0` in its k-point list), and that it wrote a `.pdos_weights` file
     with weights at every k-point. C7 says "not measured" for a run where it didn't. Look at the dry
@@ -2923,7 +2953,7 @@ The checks below follow the order of a run. Each says what to look at and what w
     warns you), and a longer `scan_lengths` gives bigger sizes to try. C8's line then gives the cell
     and why.
 
-21. **C9's excited states.** Before relying on C9, run one defect, for example with
+22. **C9's excited states.** Before relying on C9, run one defect, for example with
     `%block defects` holding `Sb_Ca + Vac_O  all  q=-1`, and `--until C9`. In
     `C_screen/jobs/excite_gs/`, check that CASTEP wrote a `.pdos_weights` file, and that C9's table of
     levels gives the defect's levels a small participation number (a few atoms) and the host's bands a
@@ -2935,7 +2965,7 @@ The checks below follow the order of a run. Each says what to look at and what w
     difference. If the SCF won't converge with the constraints, try `deltascf_smearing : 0.01`, or more
     `nextra_bands`, in `%block excite_overrides`.
 
-22. **C10's finite-size test** (`validate`). In the first relaxation's `.castep` file
+23. **C10's finite-size test** (`validate`). In the first relaxation's `.castep` file
     (`C_screen/jobs/validate/`), check that CASTEP printed a "Stress Tensor" block for the final
     structure (C10 reads the last one), and that the pristine single points did too ("Symmetrised
     Stress Tensor"). Then check in `C_screen/summary.txt` that `fit worst` is a few meV. If it isn't,
@@ -2944,11 +2974,11 @@ The checks below follow the order of a run. Each says what to look at and what w
 
 **Phases D and F**
 
-23. **D2's k-points.** D2's table says which excitations ran at the production k-points and which
+24. **D2's k-points.** D2's table says which excitations ran at the production k-points and which
     fell back to Γ, and why. For one that ran with k-points, check in its `.castep` file that the
     constrained occupations were applied at every k-point.
 
-24. **F1 and F2.** F1's misfit column should be a few meV. A large misfit, or $\hbar\omega_g$ far
+25. **F1 and F2.** F1's misfit column should be a few meV. A large misfit, or $\hbar\omega_g$ far
     from $\hbar\omega_e$, means the equal-mode approximation is poor for that excitation. Look at the
     points in `<excitation>_ccd.dat`, and check in the ΔSCF runs at the ends of the path that the same
     bands were constrained. For F2, try a smaller `lineshape_length` first to time the phonon job, and
@@ -2956,14 +2986,14 @@ The checks below follow the order of a run. Each says what to look at and what w
 
 **Packs and arrays**
 
-25. **Packs** (`pack`, `dryrun_pack`). The mock Slurm doesn't check what a pack's job script asks for.
+26. **Packs** (`pack`, `dryrun_pack`). The mock Slurm doesn't check what a pack's job script asks for.
     On the first packed step, look at a `jobs/<step>/packs/pack_NNN/job.sh` (or `dryrun_NNN`), and check
     with `sacct -j <job id> --format=JobID,JobName,NTasks,AllocCPUS,Start,End,MaxRSS` that its job steps
     ran side by side, each with its own processes. On Cirrus, also check that the steps were allowed
     their `--mem-per-cpu`. If Slurm refused it, each job's `slurm-<id>.out` says so. If the steps ran
     one after another (see their Start times in `sacct`), their memory didn't fit in the pack's at once.
 
-26. **Job arrays** (`array`). On the first array, look at `packs/array_NNN/job.sh` and `tasks.txt` in
+27. **Job arrays** (`array`). On the first array, look at `packs/array_NNN/job.sh` and `tasks.txt` in
     the step's jobs folder. Check with `squeue -r -u $USER` that its tasks are queued as
     `<array job id>_<task>`, and afterwards that each task's `slurm-<array job id>_<task>.out` and
     `.castep` are in its own job's folder. If `sbatch` refuses the array, because of a limit on the jobs
